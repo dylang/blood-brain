@@ -34,7 +34,7 @@ priv fn row_paths(a: App) -> Vec<(ui.Id, ui.Id)> {
     let .Some(p) = a.pick.clone() else { return out }
     match p.side {
         .Know => { let s = left.child("lists").child("What I know").child("know"); out.push((s, s.child(p.id))) },
-        .Owe => { let s = left.child("lists").child("What I owe").child("owe"); out.push((s, s.child(p.id))); let r = left.child("review"); out.push((r, r.child("card").child(p.id))) },
+        .Owe => { let s = left.child("lists").child("What I owe").child("owe"); out.push((s, s.child(p.id))); },
         .Page => { for s in [left.child("find").child("page"), left.child("ask"), left.child("meet")] { out.push((s, s.child(p.id))) } },
         .Today => {
             let s = main.child("right").child("today")
