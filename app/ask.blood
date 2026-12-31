@@ -1,0 +1,300 @@
+/// Asking, and turning meeting notes into facts and actions. The app finds the notes itself and shows them at once.
+/// Claude only writes the answer, and an answer that does not point at a note it was sent is thrown away.
+namespace blood_brain
+
+/// Something Claude was sent and has not answered. `id` is a question, or with `notes` a meeting.
+pub struct Thinking { pub ticket: u64, pub id: str, pub notes: bool, pub since: i64, pub sent: Vec<str> }
+
+/// Longer than Claude itself may take for meeting notes with a question waiting before them.
+const ASK_PATIENCE: i64 = 120_000
+const EMPTY_NOTES: str = "There was nothing to read in those notes."
+
+// ---- asking ----
+
+/// The notes that match a question, best first. One that would be held is left out, also when it was saved before its word was blocked.
+fn App.matching(a: App, question: str) -> Vec<brain.Item> {
+    let ws: Vec<str> = []
+    for w in brain.asked_words(question) { ws.push(" $w") }
+    let known: Vec<brain.Entity> = []
+    for e in a.state.entities.values_view() {
+        known.push(e.clone())
+        for other in e.aliases { if ws.contains(" ${brain.fold(other)}") { for w in brain.words(e.slug) { ws.push(" $w"); break } } }
+    }
+    // Every note's words are kept ready for Find, so most notes are passed over without reading them again.
+    let near: Vec<brain.Item> = []
+    let ids = a.lines.keys_view()
+    let all = a.lines.values_view()
+    for i in 0..all.len {
+        let hit = false
+        for w in ws { if all[i].1.contains(w) { hit = true; break } }
+        if hit && a.state.items.lookup(ids[i]) is .Some(x) { near.push(x) }
+    }
+    let out: Vec<brain.Item> = []
+    for x in brain.evidence(question, near, known) { if brain.held(a.state.evidence_line(x, a.zone), a.blocked) is .None { out.push(x.clone()) } }
+    out
+}
+
+/// The line in the capture field is a question.
+fn App.ask(mut a: App) {
+    if brain.held(a.draft, a.blocked) is .Some(_) { return }
+    let text = brain.clean(a.parsed()) { t => if a.state.entities.lookup(brain.entity_key(t)) is .Some(e) { .Some(e.name.clone()) } else { .None } }
+    while text.starts_with("?") { text = brain.trimmed(text[1..text.len()]) }
+    if text.is_empty() { return }
+    let q = brain.Question { id: a.new_id(), text, at: a.now }
+    for x in a.matching(q.text) { q.found.push(x.id.clone()) }
+    a.keep_question(q, .Some(a.draft.clone()))
+    a.set_draft("", 0)
+    a.kind = .None
+    a.exact = Set.new()
+    if a.panel { a.close_panel(); a.main = true; a.effects.push(.Show(.Main)) }
+    a.go_to(.Ask, q.id)
+    a.think(q)
+}
+
+/// The same question, against the notes as they are now.
+fn App.ask_again(mut a: App) {
+    let .Some(q) = a.question.clone() else { return }
+    if a.thinking_of(q.id) { return }
+    q.found = []
+    q.cites = []
+    q.answer = ""
+    q.unknown = false
+    for x in a.matching(q.text) { q.found.push(x.id.clone()) }
+    a.keep_question(q, .None)
+    a.refresh_tabs()
+    a.think(q)
+}
+
+/// `draft` goes back into the field if the disk refuses the question.
+priv fn App.keep_question(mut a: App, q: brain.Question, draft: Option<str>) {
+    if a.asked == q.id || draft is .Some(_) { a.question = .Some(q.clone()) }
+    let ticket = a.send([.Asked(q.clone())])
+    if draft is .Some(d) { a.waiting.push(Waiting { ticket, draft: d.clone(), kind: a.kind, person: "" }) }
+}
+
+priv fn App.think(mut a: App, q: brain.Question) {
+    let _ = a.ask_why.remove(q.id)
+    // A word can be blocked after the question was first asked.
+    if a.links.ai != Ai.Claude || q.found.is_empty() || brain.held(q.text, a.blocked) is .Some(_) { return }
+    let items: Vec<brain.Item> = []
+    for id in q.found { if a.item(id) is .Some(x) { items.push(x) } }
+    a.errand += 1
+    a.thoughts.push(Thinking { ticket: a.errand, id: q.id.clone(), notes: false, since: a.now, sent: q.found.clone() })
+    a.effects.push(.Reach(.Ask { ticket: a.errand, input: a.state.question_text(q.text, items, a.zone.day(a.now), a.zone) }))
+}
+
+pub fn App.thinking_of(a: App, id: str) -> bool { a.thoughts.any(|t| t.id == id) }
+
+/// What Claude said, or why it said nothing. An answer nobody waits for any more is ignored.
+fn App.said(mut a: App, ticket: u64, text: str, why: Option<blood_link.Why>) {
+    let found: Option<u64> = .None
+    for i in 0..a.thoughts.len() { if a.thoughts[i].ticket == ticket { found = .Some(i) } }
+    let .Some(i) = found else { return }
+    let t = a.thoughts.try_remove(i) ?? return
+    if t.notes { a.notes_said(t, text, why); return }
+    let q = if a.question.clone() is .Some(open) && open.id == t.id { open.clone() } else { a.state.questions.lookup(t.id) ?? return }
+    if why is .Some(w) { a.ask_why.insert(t.id.clone(), w); return }
+    match brain.check_answer(text, t.sent.len()) {
+        .Some(.Text { answer, cites }) => {
+            if brain.held(answer, a.blocked) is .Some(_) { a.ask_why.insert(t.id.clone(), .BadOutput); return }
+            q.answer = answer
+            q.cites = []
+            for n in cites { q.cites.push(t.sent[n].clone()) }
+        },
+        .Some(.Unknown) => q.unknown = true,
+        .None => { a.ask_why.insert(t.id.clone(), .BadOutput); return },
+    }
+    a.keep_question(q, .None)
+    a.refresh_tabs()
+}
+
+/// Why there is no written answer.
+pub fn ask_problem(why: blood_link.Why) -> str {
+    match why {
+        .SignedOut => "Claude Code is signed out. Open Terminal, type claude, and sign in."
+        .Offline => "Claude cannot be reached. Check that this Mac is online."
+        .RateLimited => "Claude has reached its limit for now. Try again later."
+        .NotInstalled => "The claude command was not found on this Mac."
+        .TimedOut => "Claude did not answer in time."
+        .BadOutput => "Claude’s answer did not point to your notes, so it was not used."
+        _ => "Claude did not answer."
+    }
+}
+
+/// Questions asked before, newest first.
+pub fn App.asked_before(a: App, most: u64) -> Vec<brain.Question> {
+    let out: Vec<brain.Question> = []
+    for q in a.state.questions.values_view() { if q.id != a.asked { out.push(q.clone()) } }
+    out.sort_by { x, y => if x.at != y.at { y.at.cmp(x.at) } else { y.id.cmp(x.id) } }
+    out.truncate(most)
+    out
+}
+
+// ---- meeting notes ----
+
+/// The meetings of the day on screen, in order.
+pub fn App.strip(a: App) -> Vec<brain.Meeting> {
+    let day = if a.meeting(a.met) is .Some(m) { m.day } else { a.day() }
+    let out: Vec<brain.Meeting> = []
+    for m in a.all_meetings() { if m.day == day { out.push(m.clone()) } }
+    out.sort_by { x, y => if x.start_at != y.start_at { x.start_at.cmp(y.start_at) } else { x.id.cmp(y.id) } }
+    out
+}
+
+/// Opens the nearest day before or after this one that has a meeting.
+fn App.other_day(mut a: App, later: bool) {
+    let here = if a.meeting(a.met) is .Some(m) { m.day } else { a.day() }
+    let best: Option<brain.Meeting> = .None
+    for m in a.all_meetings() {
+        if m.day == here || (m.day > here) != later { continue }
+        let nearer = if best is .Some(b) { if m.day != b.day { (m.day < b.day) == later } else { m.start_at < b.start_at } } else { true }
+        if nearer { best = .Some(m.clone()) }
+    }
+    if best is .Some(m) { a.go_to(.Meetings, m.id) }
+}
+
+pub fn App.has_day(a: App, later: bool) -> bool {
+    let here = if a.meeting(a.met) is .Some(m) { m.day } else { a.day() }
+    for m in a.all_meetings() { if m.day != here && (m.day > here) == later { return true } }
+    false
+}
+
+/// The meeting that is on, or the next one, or the last one before now.
+priv fn App.first_meeting(a: App) -> str {
+    let best: Option<brain.Meeting> = .None
+    let today = a.day()
+    for m in a.meetings { if m.day == today && m.start_at <= a.now { best = .Some(m.clone()) } }
+    if best is .Some(m) { return m.id.clone() }
+    for m in a.meetings { return m.id.clone() }
+    for m in a.all_meetings() { if m.start_at <= a.now && (if best is .Some(b) { m.start_at > b.start_at } else { true }) { best = .Some(m.clone()) } }
+    if best is .Some(m) { m.id.clone() } else { "" }
+}
+
+/// The notes under the open question, or in the open meeting.
+fn App.refresh_tabs(mut a: App) {
+    a.paged = []
+    if a.tab == Tab.Ask {
+        let .Some(q) = a.question.clone() else { return }
+        for cited in [true, false] {
+            for id in q.found { if q.cites.contains(id) == cited && a.item(id) is .Some(x) && x.status != brain.Status.Archived { a.paged.push(x) } }
+        }
+    }
+    if a.tab == Tab.Meetings {
+        if a.meeting(a.met) is .None { a.met = a.first_meeting() }
+        let list: Vec<(i64, u64)> = []
+        let items = a.state.items.values_view()
+        for i in 0..items.len { if items[i].status != brain.Status.Archived && items[i].meeting_id is .Some(m) && m == a.met { list.push((items[i].created_at, i)) } }
+        a.paged = a.newest(move list, NOTES_MAX)
+    }
+}
+
+pub fn App.suggested(a: App, meeting: str) -> Vec<brain.Suggestion> {
+    let out: Vec<brain.Suggestion> = []
+    for s in a.suggestions { if s.meeting == meeting { out.push(s.clone()) } }
+    out
+}
+
+/// Pasted notes. They are read once and never saved. Only what is kept from them is.
+fn App.read_notes(mut a: App, meeting: str, text: str) {
+    let .Some(m) = a.meeting(meeting) else { return }
+    if a.thinking_of(meeting) { a.pasted.insert(meeting.clone(), text.clone()); a.say("Still reading the notes from before.", []); return }
+    let n = brain.note_lines(text, a.blocked)
+    let said: Vec<str> = []
+    if n.held > 0 { said.push("${n.held} ${if n.held == 1 { "line was" } else { "lines were" }} held back by the private content check.") }
+    if n.left > 0 { said.push("Only the first ${n.lines.len()} lines were read. ${n.left} were left out.") }
+    a.notes_word.insert(meeting.clone(), std.text.join(said, " "))
+    if n.lines.is_empty() { if said.is_empty() { a.notes_word.insert(meeting.clone(), EMPTY_NOTES.clone()) }; return }
+    if a.links.ai != Ai.Claude { a.suggest_plain(m, n.lines); return }
+    a.errand += 1
+    a.thoughts.push(Thinking { ticket: a.errand, id: meeting.clone(), notes: true, since: a.now, sent: n.lines.clone() })
+    // The name of a meeting comes from the calendar, so it gets the same check.
+    let title = if brain.held(m.title, a.blocked) is .Some(_) { "Meeting" } else { m.title.clone() }
+    a.effects.push(.Reach(.Extract { ticket: a.errand, input: brain.notes_text(title, m.day, n.lines) }))
+}
+
+priv fn App.notes_said(mut a: App, t: Thinking, text: str, why: Option<blood_link.Why>) {
+    let .Some(m) = a.meeting(t.id) else { return }
+    if why is .None && brain.check_items(text, t.sent.len()) is .Some(list) { a.suggest_these(m, list); return }
+    a.add_word(m.id, "${if why is .Some(w) && w != blood_link.Why.BadOutput { ask_problem(w) } else { "Claude’s list did not match the notes, so it was not used." }} These come from simple rules instead.")
+    a.suggest_plain(m, t.sent)
+}
+
+priv fn App.add_word(mut a: App, meeting: str, text: str) {
+    let was = a.notes_word.lookup(meeting) ?? ""
+    a.notes_word.insert(meeting.clone(), brain.trimmed("$was $text"))
+}
+
+priv fn App.suggest_plain(mut a: App, m: brain.Meeting, lines: Vec<str>) { a.suggest_these(m, brain.plain_items(lines, m.start_at, a.zone)) }
+
+priv fn App.suggest_these(mut a: App, m: brain.Meeting, list: Vec<(brain.Kind, str)>) {
+    let n: u64 = 0
+    for (kind, text) in list {
+        if brain.held(text, a.blocked) is .Some(_) || a.suggestions.any(|s| s.meeting == m.id && s.text == text) || a.paged_has(m.id, text) { continue }
+        a.suggestions.push(brain.Suggestion { id: a.new_id(), meeting: m.id.clone(), kind, text: text.clone() })
+        n += 1
+    }
+    if n == 0 { a.add_word(m.id, "Nothing new was found in the notes.") }
+    a.keep_suggestions()
+}
+
+/// Whether the meeting already has this exact note, so reading the same notes twice adds nothing.
+priv fn App.paged_has(a: App, meeting: str, text: str) -> bool {
+    for x in a.state.items.values_view() { if x.meeting_id == .Some(meeting.clone()) && x.raw_text == text && x.status != brain.Status.Archived { return true } }
+    false
+}
+
+fn App.keep_suggestions(mut a: App) { a.jobs.push(.KeepSuggestions { list: a.suggestions.clone() }) }
+
+priv fn App.take_suggestion(mut a: App, id: str) -> Option<brain.Suggestion> {
+    for i in 0..a.suggestions.len() { if a.suggestions[i].id == id { return a.suggestions.try_remove(i) } }
+    .None
+}
+
+/// A suggestion becomes a note of its meeting.
+fn App.keep_it(mut a: App, id: str, pin: bool) {
+    let .Some(s) = a.take_suggestion(id) else { return }
+    let changes: Vec<brain.Change> = []
+    let meeting = a.meeting(s.meeting)
+    // `by Friday` in the notes means the Friday after the meeting, not after today.
+    let p = brain.parse(s.text, if meeting is .Some(m) { m.start_at } else { a.now }, a.zone, .Some(if pin { .Action } else { s.kind }))
+    let x = a.state.capture(a.new_id(), p, a.now, a.zone, .None)
+    x.source = .MeetingNotes
+    for t in a.state.named_in(s.text) { if !x.tags.contains(t) { x.tags.push(t.clone()) } }
+    let day = a.day()
+    x.today_date = if pin || (x.due_at is .Some(at) && a.zone.day(at) == day) { .Some(day) } else { .None }
+    if meeting is .Some(m) {
+        let known = a.state.meetings.lookup(m.id) == .Some(m.clone())
+        if known || a.state.held_in(.MeetingNotes(m.clone()), a.blocked) is .None {
+            x.meeting_id = .Some(m.id.clone())
+            if !known { changes.push(.MeetingNotes(m)) }
+        }
+    }
+    let new = x.id.clone()
+    changes.push(.ItemUpsert(x))
+    changes.push(.SuggestionResolve(brain.Resolve { id: s.id.clone(), kept: true }))
+    let ticket = a.send(changes)
+    a.waiting.push(Waiting { ticket, draft: s.text.clone(), kind: .Some(s.kind), person: "" })
+    a.keep_suggestions()
+    a.say(if pin { "Kept and pinned to Today" } else { "Kept" }, [.ItemArchived(brain.SetArchived { id: new, archived: true })])
+    a.hold_pick()
+}
+
+fn App.skip_it(mut a: App, id: str) {
+    let .Some(s) = a.take_suggestion(id) else { return }
+    let _ = a.send([.SuggestionResolve(brain.Resolve { id: s.id.clone(), kept: false })])
+    a.keep_suggestions()
+    a.say("Skipped", [])
+    if a.toast.clone() is .Some(t) { a.toast = .Some(Toast { back: .Some(s), ..t }) }
+    a.hold_pick()
+}
+
+/// Undo after Skip. It gets a new ID, because the old one is written down as skipped.
+fn App.put_back(mut a: App, s: brain.Suggestion) {
+    a.suggestions.push(brain.Suggestion { id: a.new_id(), ..s.clone() })
+    a.keep_suggestions()
+}
+
+/// Gives up on what never came back.
+fn App.think_late(mut a: App) {
+    for t in a.thoughts.clone() { if a.now - t.since > ASK_PATIENCE { a.said(t.ticket, "", .Some(.TimedOut)) } }
+}

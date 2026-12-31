@@ -25,9 +25,27 @@ pub fn reach(dir: str, zone: brain.Zone, errands: std.sync.Channel<Errand>, line
                 let ids = try { blood_link.Mac.push(all, zone)? } catch { w => { why = .Some(w); [] } }
                 tell(line, .Landed { ticket, ids, why })
             },
+            .Ask { ticket, input } => {
+                let (text, why) = claude_says(brain.ANSWER_PROMPT, input, brain.ANSWER_FORM, blood_link.ANSWER_SECONDS)
+                tell(line, .Said { ticket, text, why })
+            },
+            .Extract { ticket, input } => {
+                let (text, why) = claude_says(brain.NOTES_PROMPT, input, brain.NOTES_FORM, blood_link.NOTES_SECONDS)
+                tell(line, .Said { ticket, text, why })
+            },
+            .Notes { meeting, path } => {
+                let text: Option<str> = try { let raw = std.sys.Fs.read(path)?; if raw.len() > NOTES_BYTES { .None } else { .Some(std.text.from_utf8(raw)?) } } catch { _ => .None }
+                tell(line, .NotesText { meeting, text })
+            },
             .Claude { ticket } => tell(line, .Back { ticket, report: blood_link.check_claude(), events: [] }),
         }
     }
+}
+
+const NOTES_BYTES: u64 = 1_000_000
+
+fn claude_says(prompt: str, input: str, form: str, seconds: u64) -> (str, Option<blood_link.Why>) needs { blood_link.Assistant } {
+    try { (blood_link.ask_claude(prompt, input, form, seconds)?, .None) } catch { w => ("", .Some(w)) }
 }
 
 /// Invented meetings that repeat every day, so the file never goes out of date. It can also be opened in Calendar.

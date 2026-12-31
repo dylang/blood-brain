@@ -1,0 +1,196 @@
+/// Ask Brain and Meetings: a question with the notes behind its answer, and a day of meetings with what is known from each.
+namespace blood_brain
+
+const STRIP_ROW: f32 = 38.0
+const LINE_H: f32 = 22.0
+
+// ---- ask brain ----
+
+pub fn ask_page(mut v: ui.View<Msg>, a: App, room: f32) {
+    let wide = room - 2.0 * PAD
+    v.scroll("ask", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: PAD, top: 6.0, right: PAD } }) { mut v =>
+        if a.question is .Some(q) {
+            v.text_box("q", q.text, .Fill, .Hug, v.style(ink(26.0, SERIF, paper())))
+            v.text("when", "Asked ${if a.zone.day(q.at) == a.day() { "today" } else { brain.day_text(a.zone.day(q.at)) }}, ${a.clock(q.at)}", v.style(small()))
+            answer_card(mut v, a, q)
+            let based = q.cites.len()
+            let n: u64 = 0
+            for x in a.paged {
+                if n == 0 && q.cites.contains(x.id) { v.text("based", "The answer comes from", v.style(head())) }
+                if n == based || (n == 0 && !q.cites.contains(x.id)) { v.text("others", if based == 0 { "Notes that match, ${a.paged.len()}" } else { "Other notes that match" }, v.style(head())) }
+                item_row(mut v, a, x, RowKind { side: .Page, tags: true, from: true, pin: true, room: wide })
+                n += 1
+            }
+            v.spacer("s1", .Fill, .Fixed(14.0))
+        } else {
+            v.text("title", "Ask your notes", v.style(ink(26.0, SERIF, paper())))
+            v.text_box("how", "Type a question that ends in ? and press Enter. The notes that match show at once, and a written answer follows.", .Fill, .Hug, v.style(ink(14.0, ui.FACE_REGULAR, quiet())))
+        }
+        let before = a.asked_before(12)
+        if !before.is_empty() {
+            v.text("before", "Asked before", v.style(head()))
+            for q in before {
+                v.col(q.id, ui.Box { gap: 3.0, style: v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(10.0, 7.0), hover_bg: .Some(light(0.06)) }) }) { mut v =>
+                    marked(mut v, "q", q.text, "", ink(14.0, ui.FACE_MEDIUM, violet()), wide - 24.0)
+                    marked(mut v, "a", if !q.answer.is_empty() { q.answer } else if q.unknown { "Your notes did not say" } else { "No written answer" }, "", small(), wide - 24.0)
+                }
+                v.on_click(.Question(q.id.clone()))
+            }
+        }
+        v.text_box("sent", if a.links.ai == Ai.Claude { "Claude is sent your question and up to 12 matching notes, through the claude command on this Mac. You can turn that off in Connections." } else { "Nothing is sent. Choose Claude Code in Connections for written answers." }, .Fill, .Hug, v.style(small()))
+        v.spacer("end", .Fill, .Fixed(18.0))
+    }
+}
+
+/// The written answer, or why there is none.
+priv fn answer_card(mut v: ui.View<Msg>, a: App, q: brain.Question) {
+    let st = card(a.look, false)
+    st.pad = ui.Insets.all(16.0)
+    let failed = a.ask_why.lookup(q.id)
+    v.col("answer", ui.Box { gap: 10.0, style: v.style(st) }) { mut v =>
+        let busy = a.thinking_of(q.id)
+        let (text, tone): (str, ui.Color) = if !q.answer.is_empty() { (q.answer.clone(), paper()) }
+            else if busy { ("Reading ${if q.found.len() == 1 { "1 matching note" } else { "${q.found.len()} matching notes" }}…", quiet()) }
+            else if q.found.is_empty() { ("Nothing in your notes matches this question, so nothing was sent.", quiet()) }
+            else if q.unknown { ("Your notes do not say. These come closest.", quiet()) }
+            else if failed is .Some(w) { ("${ask_problem(w)} Your notes that match are below.", amber()) }
+            else { ("These notes match.", quiet()) }
+        v.text_box("t", text, .Fill, .Hug, v.style(ink(16.0, ui.FACE_REGULAR, tone)))
+        v.describe_live_polite()
+        if !busy {
+            v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+                text_button(mut v, "again", "Ask again", "", false, .AskAgain)
+                if failed is .Some(_) { text_button(mut v, "fix", "Connections", "", false, .Go(.Connect)) }
+            }
+        }
+    }
+}
+
+// ---- meetings ----
+
+pub fn meetings_page(mut v: ui.View<Msg>, a: App, room: f32) {
+    let wide = room - 2.0 * PAD
+    let list = a.strip()
+    v.scroll("meet", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: PAD, top: 6.0, right: PAD } }) { mut v =>
+        let .Some(m) = a.meeting(a.met) else {
+            if a.ready { v.text("title", "No meetings yet", v.style(ink(26.0, SERIF, paper()))); v.text_box("how", "Choose a calendar in Connections, and your meetings appear here.", .Fill, .Hug, v.style(ink(14.0, ui.FACE_REGULAR, quiet()))) }
+            return
+        }
+        v.row("day", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text("d", if m.day == a.day() { "Today" } else { brain.day_text(m.day) }, v.style(head()))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            icon_button(mut v, "earlier", "chevron.left", "The day before with a meeting", if a.has_day(false) { paper() } else { light(0.25) }, .OtherDay(false))
+            icon_button(mut v, "later", "chevron.right", "The next day with a meeting", if a.has_day(true) { paper() } else { light(0.25) }, .OtherDay(true))
+        }
+        day_strip(mut v, a, list, wide)
+        v.text_box("name", m.title, .Fill, .Hug, v.style(ink(26.0, SERIF, paper())))
+        v.text("when", "${a.clock(m.start_at)} to ${a.clock(m.end_at)}", v.style(small()))
+        let who: Vec<brain.Tag> = []
+        for p in m.people { who.push(brain.Tag { kind: .Person, slug: p.clone() }) }
+        if !who.is_empty() { tag_chips(mut v, a, who, wide) }
+        paste_card(mut v, a, m, wide)
+        v.spacer("s0", .Fill, .Fixed(8.0))
+        let waiting = a.suggested(m.id)
+        if !waiting.is_empty() {
+            v.text("suggested", "Suggested from notes, ${waiting.len()}", v.style(head()))
+            for s in waiting { suggestion_row(mut v, a, s, wide) }
+            v.spacer("s1", .Fill, .Fixed(10.0))
+        }
+        v.text("notes", if a.paged.is_empty() { "Nothing saved from this meeting yet" } else { "Notes and actions, ${a.paged.len()}" }, v.style(head()))
+        for x in a.paged { item_row(mut v, a, x, RowKind { side: .Page, tags: true, time: true, pin: true, room: wide }) }
+        v.spacer("end", .Fill, .Fixed(18.0))
+    }
+}
+
+/// Where notes go in. Everything typed or pasted here is read once and then dropped.
+priv fn paste_card(mut v: ui.View<Msg>, a: App, m: brain.Meeting, room: f32) {
+    let word = a.notes_word.lookup(m.id) ?? ""
+    if editing(a, .Page, "f:notes") { editor(mut v, a, "f:notes", room) }
+    else if a.thinking_of(m.id) { v.text("reading", "Reading the notes…", v.style(ink(14.0, ui.FACE_REGULAR, quiet()))); v.describe_live_polite() }
+    else {
+        let st = row_style(a, .Page, "f:notes")
+        st.pad = ui.Insets.all(0.0)
+        v.row("f:notes", ui.Box { w: .Hug, gap: 8.0, align: .Center, style: v.style(st) }) { mut v =>
+            text_button(mut v, "paste", if a.pasted.contains(m.id) { "Go on with the pasted notes" } else { "Paste meeting notes" }, "", false, .Edit(Pick { side: .Page, id: "f:notes" }))
+            text_button(mut v, "file", "Choose a file", "", false, .PickNotes)
+        }
+    }
+    if !word.is_empty() { v.text_box("word", word, .Fill, .Hug, v.style(ink(13.0, ui.FACE_REGULAR, amber()))); v.describe_live_polite() }
+}
+
+priv fn suggestion_row(mut v: ui.View<Msg>, a: App, s: brain.Suggestion, room: f32) {
+    let id = "s:${s.id}"
+    if editing(a, .Page, id) { editor(mut v, a, id, room); return }
+    let action = s.kind == brain.Kind.Action
+    v.row(id, ui.Box { gap: 10.0, align: .Center, style: v.style(row_style(a, .Page, id)) }) { mut v =>
+        v.system_symbol("kind", if action { "square" } else { "lightbulb" }, 20.0, 14.0, 0, .Color { color: violet() })
+        v.col("body", ui.Box { w: .Fill }) { mut v => v.text_box("text", s.text, .Fill, .Hug, v.style(body())); v.on_click(.Edit(Pick { side: .Page, id: id.clone() })) }
+        text_button(mut v, "keep", "Keep", "K", true, .KeepIt { id: s.id.clone(), pin: false })
+        text_button(mut v, "pin", "Pin", "T", false, .KeepIt { id: s.id.clone(), pin: true })
+        text_button(mut v, "skip", "Skip", "N", false, .SkipIt(s.id.clone()))
+    }
+}
+
+/// The hours of a day from left to right. The bars above it show when notes were saved.
+priv fn day_strip(mut v: ui.View<Msg>, a: App, list: Vec<brain.Meeting>, wide: f32) {
+    if list.is_empty() { return }
+    let zero = a.zone.ms(brain.at_time(std.time.parse_date(list[0].day) ?? a.zone.local(a.now).date, 0, 0))
+    let (from, to) = (9.0f32 * 60.0, 18.0f32 * 60.0)
+    for m in list { from = std.num.min(from, minutes(m.start_at, zero)); to = std.num.max(to, minutes(m.end_at, zero)) }
+    from = std.f32.floor(from / 60.0) * 60.0
+    to = std.f32.ceil(to / 60.0) * 60.0
+    let scale = wide / (to - from)
+    // Meetings at the same time go on lines of their own.
+    let ends: Vec<f32> = []
+    let rows: Vec<u64> = []
+    for m in list {
+        let at = minutes(m.start_at, zero)
+        let row = for i in 0..ends.len() { if ends[i] <= at { break i } } else { ends.push(0.0); ends.len() - 1 }
+        ends[row] = minutes(m.end_at, zero)
+        rows.push(row)
+    }
+    let half: Vec<u64> = []
+    for _ in 0..48 { half.push(0) }
+    let most: u64 = 1
+    for x in a.state.items.values_view() {
+        if x.status == brain.Status.Archived || x.created_at < zero || x.created_at >= zero + 86_400_000 { continue }
+        let i = std.num.min(((x.created_at - zero) / 1_800_000).to_u64(), 47)
+        half[i] += 1
+        most = std.num.max(most, half[i])
+    }
+    let tall = LINE_H + ends.len().to_f32() * STRIP_ROW + 18.0
+    v.stack("strip", ui.Box { h: .Fixed(tall) }) { mut v =>
+        for i in 0..48 {
+            let x = (i.to_f32() * 30.0 - from) * scale
+            if half[i] == 0 || x < 0.0 || x >= wide { continue }
+            let h = 4.0 + 14.0 * half[i].to_f32() / most.to_f32()
+            v.col("b$i", ui.Box { w: .Hug, pad: ui.Insets { left: x, top: LINE_H - 3.0 - h } }) { mut v => v.rect("bar", ui.Box { w: .Fixed(std.num.max(30.0 * scale - 2.0, 2.0)), h: .Fixed(h), style: v.style(ui.Style { radius: 2.0, bg: .Some(red().with_alpha(0.7)) }) }) }
+        }
+        for i in 0..list.len() {
+            let m = list[i]
+            let x = (minutes(m.start_at, zero) - from) * scale
+            let w = std.num.max((minutes(m.end_at, zero) - minutes(m.start_at, zero)) * scale - 2.0, 12.0)
+            let on = m.id == a.met
+            let tone = a.hue(m.id)
+            v.col("m$i", ui.Box { w: .Hug, pad: ui.Insets { left: x, top: LINE_H + rows[i].to_f32() * STRIP_ROW } }) { mut v =>
+                v.row("card", ui.Box { w: .Fixed(w), h: .Fixed(STRIP_ROW - 4.0), align: .Center, style: v.style(ui.Style { radius: 8.0, clip_children: true, pad: ui.Insets.xy(if w > 40.0 { 8.0 } else { 0.0 }, 0.0), bg: .Some(hue_dark(tone)), border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { paper() } else { hue(tone).with_alpha(0.7) }) }) }) { mut v =>
+                    if w > 40.0 { marked(mut v, "t", m.title, "", ink(13.0, ui.FACE_MEDIUM, paper()), w - 18.0) }
+                }
+                v.on_click(.Meet(m.id.clone()))
+                v.describe_click_label("${m.title}, ${a.clock(m.start_at)}")
+            }
+        }
+        let hour = from
+        while hour < to {
+            let n = (hour / 60.0).to_u64()
+            if ((hour - from) / 60.0).to_u64() % 2 == 0 {
+                v.col("h$n", ui.Box { w: .Hug, pad: ui.Insets { left: (hour - from) * scale, top: tall - 16.0 } }) { mut v =>
+                    v.text("t", "${if n % 12 == 0 { 12u64 } else { n % 12 }}${if n < 12 { "a" } else { "p" }}", v.style(ink(12.0, ui.FACE_MONO, quiet())))
+                }
+            }
+            hour += 60.0
+        }
+    }
+}
+
+priv fn minutes(at: i64, zero: i64) -> f32 { std.num.clamp((at - zero) / 60_000, 0, 1440).to_f32() }

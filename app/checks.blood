@@ -77,7 +77,7 @@ pub fn check_typing(count: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock } fai
     for i in 0..10 { let _ = state.apply(entry(now, .EntityUpsert(brain.Entity { slug: "project-$i", kind: .Project, name: "Project $i" }))) }
     for i in 0..count { let _ = state.apply(entry(now, .ItemUpsert(invented(mut r, i, now)))) }
     let a = App.new(brain.Zone.fixed(0), now)
-    a.act(.Told(.Ready { state, reviewed: a.zone.day(now), links: Links {}, blocked: ["Fabrikam", "Acme Corp"] }))
+    a.act(.Told(.Ready { state, links: Links {}, blocked: ["Fabrikam", "Acme Corp"], suggestions: [] }))
     let times: Vec<u64> = []
     let slow: u64 = 0
     let w = ui.Scene.open<Msg>(2048, 1180.0, 780.0)
@@ -106,9 +106,12 @@ pub fn check_typing(count: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock } fai
     let t = std.perf.now_ns()
     a.act(.Told(.News { ticket: 0, entries: [entry(now, .ItemUpsert(invented(mut r, count, now)))] }))
     let taken = std.perf.now_ns() - t
+    let asked = std.perf.now_ns()
+    let found = a.matching("Who will review the vendor budget with Person 1?").len()
+    let search = std.perf.now_ns() - asked
     times.sort()
-    let ok = times[times.len() - 1] < 16_000_000
-    std.sys.Stdio.write_out("  a key to finished layout: middle ${ms(times[times.len() / 2])} ms, slowest ${ms(times[times.len() - 1])} ms (limit 16), slowest in Find ${ms(slow)} ms. Lists after a save ${ms(taken)} ms\n")?
+    let ok = times[times.len() - 1] < 16_000_000 && search < 200_000_000 && found > 0
+    std.sys.Stdio.write_out("  a key to finished layout: middle ${ms(times[times.len() / 2])} ms, slowest ${ms(times[times.len() - 1])} ms (limit 16), slowest in Find ${ms(slow)} ms. Lists after a save ${ms(taken)} ms. $found notes for a question ${ms(search)} ms (limit 200)\n")?
     std.sys.Stdio.write_out("${if ok { "PASS" } else { "FAIL" }} typing with $count items\n")?
     if ok { 0 } else { 1 }
 }

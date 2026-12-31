@@ -5,14 +5,18 @@ pub enum Job {
     Save { ticket: u64, changes: Vec<brain.Change>, now: i64 }
     /// Midnight, wake and focus: start the new day if there is one, and take in edits made in another editor.
     Look { now: i64 }
-    /// The morning review of this day is over.
-    Reviewed { day: str }
     KeepLinks { links: Links }
+    /// What was found in meeting notes and is not kept or skipped yet.
+    KeepSuggestions { list: Vec<brain.Suggestion> }
     Stop
 }
 
 pub enum Done {
-    Ready { state: brain.State, reviewed: str, links: Links, blocked: Vec<str> }
+    Ready { state: brain.State, links: Links, blocked: Vec<str>, suggestions: Vec<brain.Suggestion> }
+    /// What Claude said, not checked yet.
+    Said { ticket: u64, text: str, why: Option<blood_link.Why> }
+    /// A file of meeting notes. It is read once and never saved.
+    NotesText { meeting: str, text: Option<str> }
     /// The list of blocked words, read again.
     Blocked { list: Vec<str> }
     /// The answer to a read of the Reminders list, and the items whose push landed.
@@ -40,8 +44,6 @@ fn tell(line: Line, move d: Done) needs { Wake } {
     if host != 0 { let _ = Wake.post(host, HEARD, 0, 0, 0) }
 }
 
-priv fn reviewed_path(dir: str) -> str { "$dir/.index/reviewed" }
-
 /// Runs until it is told to stop. Every save is flushed to disk before the window hears of it.
 pub fn work(dir: str, sample: bool, line: Line) needs { std.sys.Fs, std.sys.Clock, Wake } {
     try {
@@ -50,13 +52,12 @@ pub fn work(dir: str, sample: bool, line: Line) needs { std.sys.Fs, std.sys.Cloc
         let now = now_ms()
         let v = Vault.open(dir, "mac", local_zone())?
         v.roll(now)?
-        if sample { v.save(sample_changes(v.state, now, v.zone), now)?; if v.state.items.len() > 0 && !std.sys.Fs.exists(reviewed_path(dir))? { keep_reviewed(dir, v.state.rolled_to)? } }
+        if sample { v.save(sample_changes(v.state, now, v.zone), now)? }
         v.fresh = []
-        let reviewed = if std.sys.Fs.exists(reviewed_path(dir))? { std.text.from_utf8(std.sys.Fs.read(reviewed_path(dir))?) ?? "" } else { "" }
         let links = read_links(dir)
         if sample && !std.sys.Fs.exists("$dir/$SAMPLE_FILE")? { std.sys.Fs.write_durable("$dir/$SAMPLE_FILE", std.bytes.of_str(sample_file(v.zone, now)).view_of(), .Ordered)? }
         if sample && !std.sys.Fs.exists("$dir/$BLOCKED_FILE")? { std.sys.Fs.write_durable("$dir/$BLOCKED_FILE", std.bytes.of_str(BLOCKED_START).view_of(), .Ordered)? }
-        tell(line, .Ready { state: v.state.clone(), reviewed, links, blocked: v.blocked.clone() })
+        tell(line, .Ready { state: v.state.clone(), links, blocked: v.blocked.clone(), suggestions: read_suggestions(dir) })
         settle(mut v, now, line)
         serve(mut v, dir, line)
     } catch {
@@ -66,16 +67,17 @@ pub fn work(dir: str, sample: bool, line: Line) needs { std.sys.Fs, std.sys.Cloc
     }
 }
 
-priv fn keep_reviewed(dir: str, day: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("$dir/.index")?
-    std.sys.Fs.write_durable(reviewed_path(dir), std.bytes.of_str(day).view_of(), .Ordered)?
-}
-
 priv fn links_path(dir: str) -> str { "$dir/connections.json" }
 
 /// A file that cannot be read means the first choices again. Nothing in it is a note.
 fn read_links(dir: str) -> Links needs { std.sys.Fs } {
     try { std.json.decode<Links>(std.text.from_utf8(std.sys.Fs.read(links_path(dir))?)?)? } catch { _ => Links {} }
+}
+
+priv fn suggestions_path(dir: str) -> str { "$dir/suggestions.json" }
+
+fn read_suggestions(dir: str) -> Vec<brain.Suggestion> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<brain.Suggestion>>(std.text.from_utf8(std.sys.Fs.read(suggestions_path(dir))?)?)? } catch { _ => [] }
 }
 
 priv fn serve(mut v: Vault, dir: str, line: Line) needs { std.sys.Fs, Wake } {
@@ -97,8 +99,8 @@ priv fn serve(mut v: Vault, dir: str, line: Line) needs { std.sys.Fs, Wake } {
                 news(mut v, 0, line)
                 behind = .Some(now)
             },
-            .Reviewed { day } => { try { keep_reviewed(dir, day)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The review will be shown again today, because the disk refused to remember it." }) } },
             .KeepLinks { links } => { try { std.sys.Fs.write_durable(links_path(dir), std.bytes.of_str(std.json.encode(links)).view_of(), .Ordered)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The disk refused to remember your choice in Connections." }) } },
+            .KeepSuggestions { list } => { try { std.sys.Fs.write_durable(suggestions_path(dir), std.bytes.of_str(std.json.encode(list)).view_of(), .Ordered)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The disk refused to remember the suggestions from your meeting notes." }) } },
             .Stop => {
                 if behind is .Some(now) { settle(mut v, now, line) }
                 return

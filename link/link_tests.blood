@@ -14,7 +14,7 @@ layer FakeMac(step: u64, why: Why): Mac {
 layer FakeClaude(step: u64, why: Why, answer: str): Assistant {
     fn find() -> str fails { Why } { if step == 0 { fail why }; "/x/claude" }
     fn signed_in(_program: str) fails { Why } { if step == 1 { fail why } }
-    fn ask(_program: str, _prompt: str, _evidence: str, _schema: str) -> str fails { Why } { if step == 2 { fail why }; answer.clone() }
+    fn ask(_program: str, _prompt: str, _evidence: str, _schema: str, _seconds: u64) -> str fails { Why } { if step == 2 { fail why }; answer.clone() }
 }
 
 const RIGHT: str = "{\"answer\":\"On Thursday at 16:00\",\"cites\":[1]}"

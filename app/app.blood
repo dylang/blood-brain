@@ -20,16 +20,18 @@ pub const DUE_BOX: u32 = 5
 pub const FIND_BOX: u32 = 6
 
 /// A place to come back to. The last 50 are kept.
-@derive(Eq) pub struct Place { pub tab: Tab, pub person: str, pub filter: str, pub scroll: (f32, f32) }
+@derive(Eq) pub struct Place { pub tab: Tab, pub person: str, pub filter: str, pub scroll: (f32, f32)
+    /// The open question in Ask Brain, or the open meeting in Meetings.
+    pub spot: str = "" }
 const PLACES: u64 = 50
 /// Rows shown at first, and added by each Show more.
 pub const PAGE: u64 = 60
 /// Notes per person that the filter looks through.
 const NOTES_MAX: u64 = 200
-/// After this many days the review suggests taking an item off Today.
-pub const STALE_DAYS: u64 = 3
 
-@derive(Eq) pub enum Target { Item(str), Name(str), Role(str), Detail(str, u64), Note(str), Remind(str), NewEntity(brain.TagKind) }
+@derive(Eq) pub enum Target { Item(str), Name(str), Role(str), Detail(str, u64), Note(str), Remind(str), NewEntity(brain.TagKind)
+    /// Notes pasted into a meeting, and a suggestion from them.
+    Paste(str), Suggested(str) }
 
 pub struct Edit {
     pub target: Target
@@ -58,10 +60,12 @@ pub struct Offer { pub kind: brain.TagKind, pub slug: str, pub name: str, pub wh
 pub struct Menu { pub pick: Pick, pub choices: Vec<Do>, pub at: u64 = 0, pub x: f32, pub y: f32, pub soon: Vec<brain.Meeting> = [] }
 /// A row on its way to the other list of Stream. `over` is the list it would drop into.
 pub struct Carry { pub id: str, pub x: f32, pub y: f32, pub over: Option<Side> }
-pub struct Toast { pub text: str, pub undo: Vec<brain.Change>, pub ends_ns: u64 }
+pub struct Toast { pub text: str, pub undo: Vec<brain.Change>, pub ends_ns: u64
+    /// A suggestion that was skipped, for Undo.
+    pub back: Option<brain.Suggestion> = .None }
 
 /// What the window must do for the app.
-pub enum Effect { Copy(brain.Copied), Open(str), Show(Win), Ring { id: str, text: str }, Reach(Errand), PickFile, Reveal(str), Quit }
+pub enum Effect { Copy(brain.Copied), Open(str), Show(Win), Ring { id: str, text: str }, Reach(Errand), PickFile, PickNotes, Reveal(str), Quit }
 
 struct Waiting { ticket: u64, draft: str, kind: Option<brain.Kind>, person: str }
 
@@ -78,7 +82,7 @@ pub enum Msg {
     Test(Card), TestAll, Change(Card), Use(Use), PickFile, File(str), CopyDetails(Card), Reveal(str), FixCalendar
     NoDue, Untag(u64), Tag(u64), Save, Cancel, Delete
     Drag { id: str, hour: u64 }, Drop { id: str, hour: u64 }, DragOff, Carry(Carry), Switch(str)
-    Keep(str), NotToday(str), KeepAll
+    Question(str), AskAgain, Meet(str), OtherDay(bool), KeepIt { id: str, pin: bool }, SkipIt(str), PickNotes, NotesFile(str)
     Undo, ToastOver, GlowOver, Keys, Link(str), FixKeys, HideNotice(u64)
 }
 
@@ -161,10 +165,6 @@ pub struct App {
     pub reveal: u64 = 0
     pub notices: Vec<str> = []
 
-    pub reviewed: str = ""
-    pub review: Vec<brain.Item> = []
-    kept: Set<str> = Set.new()
-
     pub facts: Vec<brain.Item> = []
     pub owed: Vec<brain.Item> = []
     pub today: Vec<brain.Item> = []
@@ -184,6 +184,20 @@ pub struct App {
     pub links: Links = Links {}
     pub running: Vec<Running> = []
     pub sync: Sync = Sync {}
+    /// The open question. It is here before the disk has it.
+    pub asked: str = ""
+    pub question: Option<brain.Question> = .None
+    /// Why a question has no written answer. Gone when the app closes.
+    pub ask_why: Map<str, blood_link.Why> = Map.new()
+    pub thoughts: Vec<Thinking> = []
+    /// The open meeting, what is waiting for a decision, and notes that were pasted but not read yet.
+    pub met: str = ""
+    pub suggestions: Vec<brain.Suggestion> = []
+    pub pasted: Map<str, str> = Map.new()
+    pub notes_word: Map<str, str> = Map.new()
+    /// The notes in the page of Ask Brain or Meetings.
+    pub paged: Vec<brain.Item> = []
+    pub hit_questions: Vec<brain.Question> = []
     /// Words that must not be saved.
     pub blocked: Vec<str> = []
     /// Cards that wait for an answer to a question from macOS. The window keeps this.
@@ -253,10 +267,6 @@ pub fn App.refresh(mut a: App) {
     a.meetings = []
     for m in a.known() { if m.day == day { a.meetings.push(m.clone()) } }
     a.meetings.sort_by { x, y => if x.start_at != y.start_at { x.start_at.cmp(y.start_at) } else { x.id.cmp(y.id) } }
-    a.review = []
-    if a.ready && a.reviewed < day {
-        for x in a.today { if x.status == brain.Status.Open && x.rolled_days > 0 && !a.kept.contains(x.id) { a.review.push(x.clone()) } }
-    }
     a.refresh_prep()
     a.refresh_people()
     a.hold_pick()
@@ -346,10 +356,13 @@ pub fn App.finds(a: App) -> Vec<str> {
     for x in a.hit_notes { out.push("note/${x.id}") }
     for x in a.hit_done { out.push("note/${x.id}") }
     for m in a.hit_meetings { out.push("meeting/${m.id}") }
+    for q in a.hit_questions { out.push("question/${q.id}") }
     out
 }
 
 priv fn App.refresh_people(mut a: App) {
+    a.refresh_tabs()
+    a.hit_questions = []
     a.hits = []
     a.hit_notes = []
     a.hit_notes_all = 0
@@ -443,6 +456,12 @@ priv fn App.search_notes(mut a: App) {
     meetings.sort_by { x, y => if x.start_at != y.start_at { y.start_at.cmp(x.start_at) } else { x.id.cmp(y.id) } }
     meetings.truncate(most)
     a.hit_meetings = meetings
+    for q in a.state.questions.values_view() {
+        let line = brain.note_of(q.id, "${q.text} ${q.answer}").plain
+        if ws.all(|w| line.contains(w)) { a.hit_questions.push(q.clone()) }
+    }
+    a.hit_questions.sort_by { x, y => if x.at != y.at { y.at.cmp(x.at) } else { x.id.cmp(y.id) } }
+    a.hit_questions.truncate(most)
 }
 
 /// The record for a tag. One that was only ever typed has no details yet.
@@ -458,15 +477,21 @@ pub fn App.entity(a: App, key: str) -> brain.Entity {
 pub fn App.rows(a: App, side: Side) -> Vec<str> {
     let out: Vec<str> = []
     match side {
-        .Know => { if a.tab == Tab.Stream && a.review.is_empty() { for x in a.facts { out.push(x.id.clone()) } } },
-        .Owe => { if a.tab == Tab.Stream { for x in if a.review.is_empty() { a.owed.clone() } else { a.review.clone() } { out.push(x.id.clone()) } } },
+        .Know => { if a.tab == Tab.Stream { for x in a.facts { out.push(x.id.clone()) } } },
+        .Owe => { if a.tab == Tab.Stream { for x in a.owed { out.push(x.id.clone()) } } },
         .Today => {
             let (loose, timed, _) = a.today_parts()
             for x in loose { out.push(x.id.clone()) }
             for x in timed { out.push(x.id.clone()) }
         },
         .Page => {
-            if a.tab == Tab.Find && !a.has_record() { for x in a.about { out.push(x.id.clone()) } }
+            if a.tab == Tab.Ask { for x in a.paged { out.push(x.id.clone()) } }
+            else if a.tab == Tab.Meetings && !a.met.is_empty() {
+                out.push("f:notes")
+                for s in a.suggested(a.met) { out.push("s:${s.id}") }
+                for x in a.paged { out.push(x.id.clone()) }
+            }
+            else if a.tab == Tab.Find && !a.has_record() { for x in a.about { out.push(x.id.clone()) } }
             else if a.tab == Tab.Find && !a.person.is_empty() {
                 out.push("f:name"); out.push("f:role")
                 for i in 0..a.entity(a.person).details.len() { out.push("f:$i") }
@@ -506,7 +531,7 @@ priv fn index_in(list: Vec<str>, id: str) -> Option<u64> {
 }
 
 /// When the picked row goes away, the one that took its place is next.
-priv fn App.hold_pick(mut a: App) {
+fn App.hold_pick(mut a: App) {
     let .Some(p) = a.pick.clone() else { return }
     let list = a.rows(p.side)
     if index_in(list, p.id) is .Some(i) { a.pick_at = i; return }
@@ -528,7 +553,7 @@ pub fn App.pick_row(mut a: App, side: Side, i: u64) -> bool {
     true
 }
 
-priv fn App.sides(a: App) -> Vec<Side> { if a.tab == Tab.Find { [.Page, .Today] } else if a.tab == Tab.Work { [.Work, .Today] } else { [.Know, .Owe, .Today] } }
+priv fn App.sides(a: App) -> Vec<Side> { if a.tab == Tab.Find || a.tab == Tab.Ask || a.tab == Tab.Meetings { [.Page, .Today] } else if a.tab == Tab.Work { [.Work, .Today] } else { [.Know, .Owe, .Today] } }
 
 priv fn App.step(mut a: App, win: Win, down: bool) {
     if a.pick.clone() is .Some(p) && (p.side == Side.Panel) == (win == Win.Panel) {
@@ -577,7 +602,7 @@ pub fn App.say(mut a: App, text: str, move undo: Vec<brain.Change>) {
     a.toast = .Some(Toast { text: text.clone(), undo, ends_ns: a.now_ns + 6_000_000_000 })
 }
 
-priv fn App.new_id(mut a: App) -> str {
+fn App.new_id(mut a: App) -> str {
     let id = brain.ulid(a.now, a.luck.0, a.luck.1)
     a.luck = (a.luck.0, a.luck.1.wrapping_add(1))
     id
@@ -636,7 +661,7 @@ pub fn App.meeting_named(a: App, slug: str) -> Option<brain.Meeting> {
 priv fn App.capture(mut a: App, pin: bool) {
     if brain.trimmed(a.draft).is_empty() { return }
     if !a.ready { a.say("Still opening your notes. Press Enter again in a moment.", []); return }
-    if a.parsed().mode == brain.Mode.Ask { a.say("Asking is not built yet. Your question is still in the field.", []); return }
+    if a.parsed().mode == brain.Mode.Ask { a.ask(); return }
     // The line under the field says why, and stays there until the line is changed.
     if brain.held(a.draft, a.blocked) is .Some(_) { return }
     let kind = if pin { Option<brain.Kind>.Some(.Action) } else { a.kind }
@@ -659,7 +684,7 @@ priv fn App.capture(mut a: App, pin: bool) {
     a.say(if unlinked { "Saved without its meeting, because the name of the meeting is held" } else if on_today { "Saved and pinned to Today" } else { "Saved" }, [])
 }
 
-priv fn App.set_draft(mut a: App, text: str, caret: u64) {
+fn App.set_draft(mut a: App, text: str, caret: u64) {
     a.draft = text.clone()
     a.caret = caret
     a.suggest()
@@ -891,6 +916,7 @@ priv fn App.nudge(mut a: App, id: str, later: bool) {
 }
 
 priv fn App.copy_row(mut a: App, p: Pick) {
+    if p.id == "f:notes" { return }
     let c = if p.id.starts_with("f:") {
         let e = a.entity(a.person)
         if p.id == "f:name" || p.id == "f:note" || p.id == "f:+" { brain.copy_entity(e, a.about) }
@@ -913,6 +939,13 @@ priv fn App.open_edit(mut a: App, p: Pick) {
         e.tags = x.tags.clone()
         if x.due_at is .Some(at) { e.due = brain.due_text(at, x.due_has_time, a.day(), a.zone); if e.due.is_empty() { e.due = "Today" } }
         e.due_was = e.due.clone()
+    } else if p.id == "f:notes" { e.target = .Paste(a.met.clone()); e.text = a.pasted.lookup(a.met) ?? "" }
+    else if p.id.starts_with("s:") {
+        let id = p.id[2..p.id.len()].clone()
+        let found = false
+        for s in a.suggestions { if s.id == id { e.text = s.text.clone(); found = true } }
+        if !found { return }
+        e.target = .Suggested(id)
     } else if p.id == "f:name" { e.target = .Name(who.clone()); e.text = a.entity(who).name }
     else if p.id == "f:role" { e.target = .Role(who.clone()); e.text = a.entity(who).role }
     else if p.id == "f:note" { e.target = .Note(who) }
@@ -945,6 +978,8 @@ priv fn App.custom_reminder(mut a: App, p: Pick) {
 /// Going elsewhere saves the open editor. A new person or project is only added on purpose, with Enter or Save.
 pub fn App.leave(mut a: App) -> bool {
     if a.edit is .Some(e) && e.target is .NewEntity(_) { a.close_edit(); return true }
+    // Pasted notes are only read on purpose. Until then they stay in the field.
+    if a.edit.clone() is .Some(e) && e.target is .Paste(id) { a.pasted.insert(id.clone(), e.text.clone()); a.close_edit(); return true }
     a.commit()
 }
 
@@ -1016,6 +1051,21 @@ pub fn App.commit(mut a: App) -> bool {
                 if !x.tags.contains(tag_of(n)) { x.tags.push(tag_of(n)) }
                 changes.push(.ItemUpsert(x))
             }
+        },
+        .Paste(id) => {
+            let _ = a.pasted.remove(id)
+            a.close_edit()
+            if !text.is_empty() { a.read_notes(id, text) }
+            return true
+        },
+        .Suggested(id) => {
+            if brain.held(text, a.blocked) is .Some(h) {
+                e.problem = held_words(h)
+                a.edit = .Some(e.clone())
+                a.focus(.Main, TEXT_BOX)
+                return false
+            }
+            if !text.is_empty() { for i in 0..a.suggestions.len() { if a.suggestions[i].id == id { a.suggestions[i].text = text.clone() } }; a.keep_suggestions() }
         },
         .Remind(id) => {
             if text.is_empty() { a.close_edit(); return true }
@@ -1090,12 +1140,19 @@ priv fn App.add_tag(mut a: App, i: u64) {
 
 // ---- places ----
 
-pub fn App.place(a: App) -> Place { Place { tab: a.tab, person: a.person.clone(), filter: a.filter.clone(), scroll: a.scroll } }
+pub fn App.place(a: App) -> Place { Place { tab: a.tab, person: a.person.clone(), filter: a.filter.clone(), scroll: a.scroll, spot: a.spot_of(a.tab) } }
 
-priv fn App.visit(mut a: App, tab: Tab, person: str, filter: str) {
+priv fn App.spot_of(a: App, tab: Tab) -> str { if tab == Tab.Ask { a.asked.clone() } else if tab == Tab.Meetings { a.met.clone() } else { "" } }
+
+priv fn App.visit(mut a: App, tab: Tab, person: str, filter: str) { a.visit_spot(tab, person, filter, a.spot_of(tab)) }
+
+/// Opens a question or a meeting on its own tab.
+fn App.go_to(mut a: App, tab: Tab, spot: str) { a.visit_spot(tab, a.person.clone(), a.filter.clone(), spot); a.refresh_tabs() }
+
+priv fn App.visit_spot(mut a: App, tab: Tab, person: str, filter: str, spot: str) {
     let was = a.place()
-    let next = Place { tab, person: person.clone(), filter: filter.clone(), scroll: (if tab == was.tab { was.scroll.0 } else { 0.0 }, 0.0) }
-    if next.tab == was.tab && next.person == was.person { return }
+    let next = Place { tab, person: person.clone(), filter: filter.clone(), scroll: (if tab == was.tab { was.scroll.0 } else { 0.0 }, 0.0), spot: spot.clone() }
+    if next.tab == was.tab && next.person == was.person && next.spot == was.spot { return }
     a.back.push(was)
     if a.back.len() > PLACES { let _ = a.back.try_remove(0) }
     a.ahead = []
@@ -1105,10 +1162,15 @@ priv fn App.visit(mut a: App, tab: Tab, person: str, filter: str) {
 priv fn App.show(mut a: App, p: Place) {
     a.tab = p.tab
     // Only tabs that draw their two lists can be scrolled.
-    a.scroll_to = if p.tab == Tab.Find || p.tab == Tab.Work || (p.tab == Tab.Stream && a.review.is_empty()) { .Some(p.scroll) } else { .None }
+    a.scroll_to = if p.tab == Tab.Find || p.tab == Tab.Work || p.tab == Tab.Stream { .Some(p.scroll) } else { .None }
     a.filter = p.filter.clone()
     a.scroll = p.scroll
     a.person = p.person.clone()
+    if p.tab == Tab.Meetings { a.met = p.spot.clone() }
+    if p.tab == Tab.Ask {
+        a.asked = p.spot.clone()
+        if !(a.question is .Some(q) && q.id == a.asked) { a.question = a.state.questions.lookup(a.asked) }
+    }
     if a.pick is .Some(x) && x.side != Side.Panel { a.pick = .None }
     a.refresh_people()
 }
@@ -1143,21 +1205,6 @@ fn App.next_person(mut a: App, down: bool) {
     a.person = list[i].clone()
     a.reveal += 1
     a.refresh_people()
-}
-
-// ---- the morning review ----
-
-priv fn App.end_review(mut a: App) {
-    let day = a.day()
-    a.reviewed = day.clone()
-    a.kept = Set.new()
-    a.jobs.push(.Reviewed { day })
-    a.refresh()
-}
-
-priv fn App.keep(mut a: App, id: str) {
-    let _ = a.kept.insert(id.clone())
-    if a.review.len() <= 1 { a.end_review() } else { a.refresh() }
 }
 
 // ---- messages ----
@@ -1229,10 +1276,7 @@ pub fn App.act(mut a: App, move m: Msg) {
         },
         .Drag { id, hour } => a.drag = .Some((id, hour)),
         .Drop { id, hour } => { a.drag = .None; a.set_time(id, a.hour(hour)) },
-        .Keep(id) => a.keep(id),
-        .NotToday(id) => { let _ = a.kept.insert(id.clone()); a.pin(id); if a.review.len() <= 1 { a.end_review() } else { a.refresh() } },
-        .KeepAll => a.end_review(),
-        .Undo => { if a.toast.clone() is .Some(t) { a.toast = .None; let _ = a.send(t.undo.clone()) } },
+        .Undo => { if a.toast.clone() is .Some(t) { a.toast = .None; let _ = a.send(t.undo.clone()); if t.back is .Some(s) { a.put_back(s) } } },
         .ToastOver => a.toast = .None,
         .GlowOver => a.glow_ns = .None,
         .Beat => {},
@@ -1245,6 +1289,14 @@ pub fn App.act(mut a: App, move m: Msg) {
         .CopyDetails(c) => { a.effects.push(.Copy(brain.copy_text(a.details(c)))); a.say("Copied", []) },
         .Reveal(name) => a.effects.push(.Reveal(name)),
         .FixCalendar => { a.close_panel(); a.main = true; a.effects.push(.Show(.Main)); a.open_tab(.Connect) },
+        .Question(id) => { if a.panel { a.effects.push(.Show(.Main)) }; a.close_panel(); a.main = true; a.go_to(.Ask, id) },
+        .AskAgain => a.ask_again(),
+        .Meet(id) => { a.go_to(.Meetings, id) },
+        .OtherDay(later) => a.other_day(later),
+        .KeepIt { id, pin } => a.keep_it(id, pin),
+        .SkipIt(id) => a.skip_it(id),
+        .PickNotes => a.effects.push(.PickNotes),
+        .NotesFile(path) => a.effects.push(.Reach(.Notes { meeting: a.met.clone(), path })),
         .Prepare(id) => { a.prep_for = if a.prep_for == id { "" } else { id }; a.refresh() },
         .Keys => { a.keys = !a.keys; a.menu = .None },
         .Link(url) => a.effects.push(.Open(url)),
@@ -1268,6 +1320,7 @@ priv fn App.flip_kind(mut a: App) {
 }
 
 priv fn App.open_menu(mut a: App, p: Pick, x: f32, y: f32) {
+    if p.id == "f:notes" || p.id.starts_with("s:") { return }
     let choices: Vec<Do> = [.Copy]
     if a.item(p.id) is .Some(i) {
         choices.push(.Edit)
@@ -1301,11 +1354,12 @@ priv fn App.tick(mut a: App) {
 
 priv fn App.told(mut a: App, move d: Done) {
     match move d {
-        .Ready { state, reviewed, links, blocked } => {
+        .Ready { state, links, blocked, suggestions } => {
+            // One that was kept or skipped just before the app stopped is not offered again.
+            for s in suggestions { if !state.resolved.contains(s.id) { a.suggestions.push(s.clone()) } }
             a.blocked = blocked
             a.state = state
             a.links = links
-            a.reviewed = reviewed
             a.ready = true
             for x in a.state.items.values_view() { a.learn(x) }
             a.looked = a.zone.day(a.now)
@@ -1315,6 +1369,8 @@ priv fn App.told(mut a: App, move d: Done) {
             a.look_outside()
         },
         .Back { ticket, report, events } => a.heard_back(ticket, report, events),
+        .Said { ticket, text, why } => a.said(ticket, text, why),
+        .NotesText { meeting, text } => { if text is .Some(t) { a.read_notes(meeting, t) } else { a.say("That file could not be read as text.", []) } },
         .Blocked { list } => a.blocked = list,
         .Listed { ticket, list, found, why } => a.listed(ticket, list, found, why),
         .Landed { ticket, ids, why } => a.landed(ticket, ids, why),
@@ -1487,7 +1543,7 @@ pub fn App.press(mut a: App, win: Win, key: Press) {
             't' => { if a.edit is .None && !a.draft.is_empty() { a.flip_kind() } },
             '/' => { a.keys = !a.keys; a.menu = .None },
             'c' => { if a.pick is .Some(p) { a.copy_row(p) } },
-            'z' => { if a.toast is .Some(t) && !t.undo.is_empty() { a.act(.Undo) } },
+            'z' => { if a.toast is .Some(t) && (!t.undo.is_empty() || t.back is .Some(_)) { a.act(.Undo) } },
             _ => {},
         }
         return
@@ -1514,7 +1570,16 @@ pub fn App.press(mut a: App, win: Win, key: Press) {
     }
     let .Some(p) = a.pick.clone() else { return }
     if (p.side == Side.Panel) != (win == Win.Panel) { return }
-    let in_review = p.side == Side.Owe && !a.review.is_empty()
+    if p.id.starts_with("s:") {
+        let id = p.id[2..p.id.len()].clone()
+        match key {
+            .Ch(c) => match c { 'k' => a.keep_it(id, false), 't' => a.keep_it(id, true), 'n' => a.skip_it(id), 'e' => a.open_edit(p), _ => {} },
+            .Enter => a.open_edit(p),
+            .Right => a.sideways(true),
+            _ => {},
+        }
+        return
+    }
     match key {
         .Left => a.sideways(false),
         .Right => a.sideways(true),
@@ -1527,8 +1592,6 @@ pub fn App.press(mut a: App, win: Win, key: Press) {
             'm' => a.open_menu(p, -1.0, -1.0),
             's' => a.switch_kind(p.id),
             'r' => a.remind_menu(Menu { pick: p, choices: [], x: -1.0, y: -1.0 }),
-            'k' => { if in_review { a.act(.Keep(p.id.clone())) } },
-            'n' => { if in_review { a.act(.NotToday(p.id.clone())) } },
             _ => {},
         },
         _ => {},

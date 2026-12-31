@@ -36,6 +36,10 @@ pub enum Errand {
     /// Read the whole list, and later send changes to it. Only after the test has passed.
     Sync { ticket: u64 }
     Push { ticket: u64, all: Vec<brain.Push> }
+    /// A question with the notes that match it, and the lines of meeting notes.
+    Ask { ticket: u64, input: str }
+    Extract { ticket: u64, input: str }
+    Notes { meeting: str, path: str }
 }
 
 pub struct Running { pub card: Card, pub ticket: u64, pub since: i64, pub quiet: bool }
@@ -73,7 +77,7 @@ pub fn use_words(u: Use) -> str {
             .Typed => "No calendar. Type ~ and a meeting that already has notes"
         }
         .Phone(p) => match p { .Here => "Today stays on this Mac", .Reminders => "Keeps Today in step with the list named “Blood Brain test” and no other" }
-        .Ai(x) => match x { .Claude => "Written answers are not built yet. The test asks one invented question", .Search => "Finds your notes without any AI" }
+        .Ai(x) => match x { .Claude => "Writes an answer from up to 12 matching notes, and reads meeting notes", .Search => "Finds your notes without any AI. Nothing is sent" }
     }
 }
 
@@ -227,6 +231,7 @@ fn App.heard_back(mut a: App, ticket: u64, r: blood_link.Report, move events: Ve
 fn App.look_outside(mut a: App) {
     for x in a.running.clone() { if a.now - x.since > PATIENCE && !a.asking.contains(x.card) { a.heard_back(x.ticket, blood_link.Report { why: .Some(.TimedOut), code: "no answer" }, []) } }
     a.sync_late()
+    a.think_late()
     a.sync_soon()
     if !a.ready || a.links.calendar == Calendar.Sample || a.links.calendar == Calendar.Typed { return }
     let last = if a.links.calendar_test is .Some(t) { t.at } else { 0 }

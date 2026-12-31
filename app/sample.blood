@@ -25,8 +25,8 @@ nexus|Nexus sync|990|1020|ines-halloran,kofi-brandt,owen-tait"
 const ITEMS: str = "action|Send the Q1 headcount numbers to Bruno|@bruno-okafor #q1-plan|520|720||today|2|
 action|Review the runner capacity proposal|@tomas-vega #self-serve-runners|552|870|standup|today|0|
 action|Send Owen the Nexus staffing numbers|@owen-tait #nexus|524|870||today|0|
-action|Confirm the pilot teams|#self-serve-runners|526|870||today|0|
-action|Reply to Kofi about scope|@kofi-brandt #nexus|528|885||today|0|
+action|Confirm the pilot teams|#self-serve-runners|526|870||today|9|
+action|Reply to Kofi about scope|@kofi-brandt #nexus|528|885||today|4|
 fact|Nexus access steps/1. Ask Maya for the read-only role first/2. Then file the form: https:~~example.com~nexus~access|@maya-lindqvist #nexus|641||arch||0|
 action|Fix the flaky nightly suite with Tomas|@tomas-vega #release-train|555||standup|today|1|
 action|Book the design critique room|@priya-nand|530|||today|0|done

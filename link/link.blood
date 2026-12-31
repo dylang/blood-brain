@@ -31,7 +31,7 @@ pub service Assistant {
     fn find() -> str fails { Why }
     fn signed_in(program: str) fails { Why }
     /// `evidence` goes in on stdin. The answer comes back as JSON in the shape of `schema`.
-    fn ask(program: str, prompt: str, evidence: str, schema: str) -> str fails { Why }
+    fn ask(program: str, prompt: str, evidence: str, schema: str, seconds: u64) -> str fails { Why }
 }
 
 /// How far a test got. `code` is for a support request and never holds anything that was read.
@@ -79,11 +79,18 @@ pub const ANSWER_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"answer\":
 pub fn check_claude() -> Report needs { Assistant } {
     let program = try { Assistant.find()? } catch { w => return stop(0, w, "find ${plain("$w")}") }
     try { Assistant.signed_in(program)? } catch { w => return stop(1, w, "status ${plain("$w")}") }
-    let text = try { Assistant.ask(program, PROMPT, EVIDENCE, ANSWER_SCHEMA)? } catch { w => return stop(2, w, "ask ${plain("$w")}") }
+    let text = try { Assistant.ask(program, PROMPT, EVIDENCE, ANSWER_SCHEMA, ANSWER_SECONDS)? } catch { w => return stop(2, w, "ask ${plain("$w")}") }
     let a = try { std.json.decode<Answer>(text)? } catch { std.json.Bad { .. } => return stop(2, .BadOutput, "shape") }
     if a.cites.len() != 1 || a.cites[0] != 1 || !a.answer.contains("Thursday") { return stop(2, .BadOutput, "wrong item") }
     Report { passed: 3 }
 }
+
+/// Sends text to Claude on stdin, so it never shows in the list of running programs. The caller checks what comes back.
+pub fn ask_claude(prompt: str, input: str, form: str, seconds: u64) -> str needs { Assistant } fails { Why } { Assistant.ask(Assistant.find()?, prompt, input, form, seconds)? }
+
+pub const ANSWER_SECONDS: u64 = 30
+/// Meeting notes are longer than a question.
+pub const NOTES_SECONDS: u64 = 60
 
 /// `Refused` for `Access.Refused`.
 priv fn plain(name: str) -> str { let at = name.find(".") ?? return name.clone(); name[at + 1..name.len()].clone() }

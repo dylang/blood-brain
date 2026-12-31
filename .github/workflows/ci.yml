@@ -32,6 +32,9 @@ jobs:
           persist-credentials: false
       - run: sh .github/install-blood.sh
       - run: blood test ${{ matrix.package }}
+        env:
+          # One test cuts the power at every write. It takes 12 seconds on a new Mac and longer than the usual 30 here.
+          BLOOD_TEST_TIMEOUT_MS: 240000
 
   build:
     name: Build the app
