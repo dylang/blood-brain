@@ -1,0 +1,24 @@
+/// Stands in for Claude in the scripted window checks, so they send nothing and always see the same words.
+/// Its answer is the first note it was sent, and its suggestions are the first lines.
+namespace blood_brain
+
+@derive(std.Json) struct CannedAnswer { found: bool, answer: str, cites: Vec<u64> }
+@derive(std.Json) struct CannedItem { kind: str, text: str, line: u64 }
+@derive(std.Json) struct CannedItems { items: Vec<CannedItem> }
+
+layer Canned: blood_link.Assistant {
+    fn find() -> str fails { blood_link.Why } { "canned" }
+    fn signed_in(_program: str) fails { blood_link.Why } {}
+    fn ask(_program: str, prompt: str, input: str, _form: str, _seconds: u64) -> str fails { blood_link.Why } {
+        let lines: Vec<str> = []
+        for l in input.split("\n") { let at = l.find(". ") ?? continue; if at < 4 { lines.push(l[at + 2..l.len()].clone()) } }
+        if prompt == brain.ANSWER_PROMPT {
+            if lines.is_empty() { fail blood_link.Why.BadOutput }
+            let at = lines[0].find(": ") ?? 0
+            return std.json.encode(CannedAnswer { found: true, answer: "${lines[0][at + 2..lines[0].len()]}.", cites: [1] })
+        }
+        let out = CannedItems { items: [] }
+        for i in 0..lines.len() { if i < 4 { out.items.push(CannedItem { kind: if i % 2 == 0 { "action" } else { "fact" }, text: lines[i].clone(), line: i + 1 }) } }
+        std.json.encode(out)
+    }
+}

@@ -1,4 +1,4 @@
 /// Written by build.sh, which raises the last number with every build: 0, the milestone, the build.
 namespace blood_brain
 
-pub const VERSION: str = "0.3.4"
+pub const VERSION: str = "0.4.1"

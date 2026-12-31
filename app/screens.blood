@@ -118,15 +118,8 @@ priv fn left_pane(mut v: ui.View<Msg>, a: App, room: f32) {
         .Find => find(mut v, a, room)
         .Work => work_done(mut v, a, room - 2.0 * PAD)
         .Connect => connections(mut v, a, room)
-        .Ask => later(mut v, "Ask Brain", "Written answers with their sources are not built yet. Until then, a line that ends in ? stays in the field.")
-        .Meetings => later(mut v, "Meetings", "The day strip and meeting notes are not built yet. Today’s sample meetings are beside your day on the right.")
-    }
-}
-
-priv fn later(mut v: ui.View<Msg>, title: str, text: str) {
-    v.col("later", ui.Box { gap: 8.0, pad: ui.Insets.xy(26.0, 30.0), max_w: 460.0 }) { mut v =>
-        v.text("t", title, v.style(ink(26.0, SERIF, paper())))
-        v.text_box("d", text, .Fill, .Hug, v.style(ink(14.0, ui.FACE_REGULAR, quiet())))
+        .Ask => ask_page(mut v, a, room)
+        .Meetings => meetings_page(mut v, a, room)
     }
 }
 
@@ -397,6 +390,11 @@ priv fn find(mut v: ui.View<Msg>, a: App, room: f32) {
                     for m in a.hit_meetings { find_row(mut v, a, "meeting/${m.id}", m.title, [if m.day == a.day() { "Today, ${a.clock(m.start_at)}" } else { brain.due_text(m.start_at, true, a.day(), a.zone) }]) }
                     v.spacer("afterMeetings", .Fill, .Fixed(12.0))
                 }
+                if !a.hit_questions.is_empty() {
+                    v.text("Questions", "Questions, ${a.hit_questions.len()}", v.style(head()))
+                    for q in a.hit_questions { find_row(mut v, a, "question/${q.id}", q.text, [brain.excerpt(q.answer, a.filter)]) }
+                    v.spacer("afterQuestions", .Fill, .Fixed(12.0))
+                }
                 if looking { new_entity_row(mut v, a, "f:person", "Add as a person"); new_entity_row(mut v, a, "f:project", "Add as a project") }
             }
         }
@@ -451,6 +449,13 @@ priv fn note_row(mut v: ui.View<Msg>, a: App, x: brain.Item) {
 
 /// A note or a meeting that was found.
 priv fn found_page(mut v: ui.View<Msg>, a: App, room: f32) {
+    if a.person.starts_with("question/") {
+        let .Some(q) = a.state.questions.lookup(a.person[9..a.person.len()]) else { return }
+        v.text_box("name", q.text, .Fill, .Hug, v.style(ink(22.0, SERIF, paper())))
+        v.text_box("answer", if !q.answer.is_empty() { q.answer } else if q.unknown { "Your notes did not say." } else { "No written answer." }, .Fill, .Hug, v.style(body()))
+        text_button(mut v, "open", "Open in Ask Brain", "", false, .Question(q.id.clone()))
+        return
+    }
     if a.person.starts_with("meeting/") {
         let .Some(m) = a.meeting(a.person[8..a.person.len()]) else { return }
         v.text_box("name", m.title, .Fill, .Hug, v.style(ink(22.0, ui.FACE_SEMIBOLD, paper())))
@@ -458,6 +463,7 @@ priv fn found_page(mut v: ui.View<Msg>, a: App, room: f32) {
         let who: Vec<brain.Tag> = []
         for p in m.people { who.push(brain.Tag { kind: .Person, slug: p.clone() }) }
         if !who.is_empty() { tag_chips(mut v, a, who, room) }
+        text_button(mut v, "open", "Open in Meetings", "", false, .Meet(m.id.clone()))
         v.spacer("s1", .Fill, .Fixed(8.0))
         v.text("notes", if a.about.is_empty() { "No notes from this meeting" } else { "Notes and actions, ${a.about.len()}" }, v.style(head()))
     } else {
@@ -513,14 +519,17 @@ priv fn new_row(mut v: ui.View<Msg>, a: App, id: str, label: str, room: f32) {
 pub fn hint_list(a: App) -> Vec<(str, str, Msg)> {
     let main = Win.Main
     if a.menu is .Some(_) { return [("↑ ↓", "Choose", .Press { win: main, key: .Down }), ("Enter", "Do it", .Press { win: main, key: .Enter }), ("Esc", "Close", .MenuOff)] }
-    if a.edit is .Some(e) && e.side != Side.Panel { return [("Enter", "Save", .Save), ("⇧Enter", "New line", .Hold), ("Esc", "Cancel", .Cancel)] }
+    if a.edit is .Some(e) && e.side != Side.Panel { return [("Enter", if e.target is .Paste(_) { "Find facts and actions" } else { "Save" }, .Save), ("⇧Enter", "New line", .Hold), ("Esc", "Cancel", .Cancel)] }
     if a.main_box == FILTER_BOX { return [("↑ ↓", "Choose", .Press { win: main, key: .Down }), ("Enter", "Open", .Hold), ("Esc", "Clear", .Hold)] }
     if a.main_box == MAIN_BOX && !a.draft.is_empty() {
         if !a.offers.is_empty() { return [("Enter", "Add", .Offer(a.offer)), ("↑ ↓", "Choose", .Hold), ("Esc", "Close", .Hold)] }
+        if a.parsed().mode == brain.Mode.Ask { return [("Enter", "Ask", .Hold), ("⇧Enter", "New line", .Hold), ("Esc", "Clear", .Hold)] }
         return [("Enter", "Save", .Hold), ("⌘Enter", "Save to Today", .Hold), ("⌘T", "Action or Fact", .Kind), ("⇧Enter", "New line", .Hold)]
     }
     if a.pick is .Some(p) && p.side != Side.Panel {
         let id = p.id.clone()
+        if id == "f:notes" { return [("Enter", "Paste meeting notes", .Edit(p.clone())), ("↑ ↓", "Pick an item", .Press { win: main, key: .Down })] }
+        if id.starts_with("s:") { let own = id[2..id.len()].clone(); return [("K", "Keep", .KeepIt { id: own.clone(), pin: false }), ("T", "Keep and pin to Today", .KeepIt { id: own.clone(), pin: true }), ("N", "Skip", .SkipIt(own)), ("E", "Edit", .Edit(p.clone()))] }
         if id.starts_with("f:") { return [("Enter", "Edit", .Edit(p.clone())), ("⌘C", "Copy", .Press { win: main, key: .Cmd('c') }), ("← →", "Column", .Press { win: main, key: .Right })] }
         if p.side == Side.Owe && !a.review.is_empty() { return [("K", "Keep", .Keep(id.clone())), ("N", "Not today", .NotToday(id)), ("E", "Edit", .Edit(p.clone()))] }
         let out: Vec<(str, str, Msg)> = [("E", "Edit", .Edit(p.clone()))]
@@ -560,7 +569,7 @@ Anywhere|⌘[ and ⌘]|Back and forward
 Anywhere|⌘F|Find anything
 Anywhere|⌘Z|Undo the last change to a row
 Anywhere|Esc|Close what is open, or clear the field
-Capture|Enter|Save
+Capture|Enter|Save, or ask if the line ends in ?
 Capture|⇧Enter|New line
 Capture|⌘Enter|Save and pin to Today
 Capture|@ # ~|Suggest a person, project or meeting
@@ -574,6 +583,7 @@ On an item|S|Move to the other list, or drag it there
 On an item|R|Remind me
 On an item|⌘C|Copy as Markdown
 On an item|M|Open the menu
+On a suggestion|K, T, N|Keep, keep and pin, skip
 On a Today item|⌥↑ ⌥↓|Move by 15 minutes
 While editing|Enter, ⇧Enter|Save, new line
 While editing|Esc|Drop the change"

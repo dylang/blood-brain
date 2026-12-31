@@ -2,7 +2,7 @@
 /// It sends only what it is given, takes no tools and no settings, and keeps no record of the session.
 namespace blood_link
 
-const TIMEOUT_NS: u64 = 30_000_000_000
+const STATUS_SECONDS: u64 = 30
 
 @derive(std.Json) struct Status { loggedIn: bool = false }
 @derive(std.Json) struct Said { is_error: bool = true, structured_output: Option<std.json.Value> = .None }
@@ -17,14 +17,14 @@ pub layer ClaudeCode(home: str, folder: str): Assistant needs { std.sys.Process,
     }
 
     fn signed_in(program: str) fails { Why } {
-        let out = run(program, ["auth", "status"], "", folder)?
+        let out = run(program, ["auth", "status"], "", folder, STATUS_SECONDS)?
         let s = try { std.json.decode<Status>(out.stdout)? } catch { std.json.Bad { .. } => fail Why.BadOutput }
         if !s.loggedIn { fail Why.SignedOut }
     }
 
-    fn ask(program: str, prompt: str, evidence: str, schema: str) -> str fails { Why } {
+    fn ask(program: str, prompt: str, evidence: str, schema: str, seconds: u64) -> str fails { Why } {
         let out = run(program, ["-p", prompt.clone(), "--output-format", "json", "--json-schema", schema.clone(), "--permission-mode", "dontAsk", "--permission-prompts", "none"
-            "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"], evidence, folder)?
+            "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"], evidence, folder, seconds)?
         read_answer(out.stdout, out.stderr)?
     }
 }
@@ -48,11 +48,11 @@ fn reason_in(text: str) -> Why {
     else { .BadOutput }
 }
 
-priv fn run(program: str, args: Vec<str>, input: str, folder: str) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { Why } {
+priv fn run(program: str, args: Vec<str>, input: str, folder: str, seconds: u64) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { Why } {
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.cwd = folder.clone()
-    cmd.timeout_ns = TIMEOUT_NS
+    cmd.timeout_ns = seconds * 1_000_000_000
     let out = try { talk(cmd, input)? } catch { std.sys.IoError { kind, .. } => fail if kind == std.sys.IoKind.NotFound { Why.NotInstalled } else { Why.BadOutput } }
     if out.timed_out { fail Why.TimedOut }
     out

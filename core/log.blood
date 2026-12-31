@@ -38,6 +38,8 @@ pub enum Change {
     ItemUpsert(Item), ItemDone(SetDone), ItemToday(SetToday), ItemArchived(SetArchived), TagLink(LinkTag),
     EntityUpsert(Entity), MeetingNotes(Meeting), SuggestionResolve(Resolve), DayRolled(Rolled),
     SyncBase(Base), TitleLost(LostTitle),
+    /// A question, and again with its answer.
+    Asked(Question),
 }
 
 /// Sorts by time, then counter, then device: `1798472520000-0000-mac`.
@@ -70,6 +72,7 @@ pub fn write_line(e: Entry) -> str {
         .DayRolled(x) => ("day.rolled", std.json.encode(x)),
         .SyncBase(x) => ("sync.base", std.json.encode(x)),
         .TitleLost(x) => ("item.title_lost", std.json.encode(x)),
+        .Asked(x) => ("question.asked", std.json.encode(x)),
     }
     std.json.encode(Line { v: 1, hlc: e.hlc.clone(), op, body })
 }
@@ -97,6 +100,7 @@ priv fn read_change(op: str, body: str) -> Option<Change> fails { std.json.Bad }
     if op == "day.rolled" { return .Some(.DayRolled(std.json.decode<Rolled>(body)?)) }
     if op == "sync.base" { return .Some(.SyncBase(std.json.decode<Base>(body)?)) }
     if op == "item.title_lost" { return .Some(.TitleLost(std.json.decode<LostTitle>(body)?)) }
+    if op == "question.asked" { return .Some(.Asked(std.json.decode<Question>(body)?)) }
     .None
 }
 
@@ -161,6 +165,7 @@ pub struct State {
     pub meeting_files: Map<str, str>
     pub bases: Map<str, Base>
     pub resolved: Map<str, bool>
+    pub questions: Map<str, Question>
     /// When an item's words last changed here. Without an entry they are as first saved.
     pub named_at: Map<str, i64>
     /// The last day that was rolled over to. Empty before the first one.
@@ -170,7 +175,7 @@ pub struct State {
 }
 
 pub fn State.new() -> State {
-    State { items: Map.new(), entities: Map.new(), meetings: Map.new(), meeting_files: Map.new(), bases: Map.new(), resolved: Map.new(), named_at: Map.new(), rolled_to: "", last: "", count: 0 }
+    State { items: Map.new(), entities: Map.new(), meetings: Map.new(), meeting_files: Map.new(), bases: Map.new(), resolved: Map.new(), questions: Map.new(), named_at: Map.new(), rolled_to: "", last: "", count: 0 }
 }
 
 pub fn entity_key(t: Tag) -> str { "${kind_name(t.kind)}/${t.slug}" }
@@ -260,6 +265,7 @@ pub fn State.apply(mut s: State, e: Entry) -> Touched {
             put(mut s, item)
         },
         .TitleLost(_) => .Nothing,
+        .Asked(x) => { s.questions.insert(x.id.clone(), x.clone()); .Nothing },
         .DayRolled(x) => roll(mut s, x),
     }
 }

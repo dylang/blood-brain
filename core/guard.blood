@@ -154,6 +154,7 @@ pub fn State.held_in(s: State, c: Change, blocked: Vec<str>) -> Option<Held> {
             if s.items.lookup(b.id) is .Some(old) && old.clean_text == p.title { return .None }
             held(p.title, blocked)
         },
+        .Asked(q) => held("${q.text}\n${q.answer}", blocked),
         .ItemDone(_) | .ItemToday(_) | .ItemArchived(_) | .SuggestionResolve(_) | .DayRolled(_) | .TitleLost(_) => .None,
     }
 }
