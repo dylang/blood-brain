@@ -1,0 +1,48 @@
+/// Midnight: open items move to the new day. Running it twice changes nothing, and it never runs backwards.
+namespace brain
+
+/// The day the app is on. After flying west the Mac's date can be behind a day already rolled, so the later one counts.
+pub fn State.today(s: State, local_day: str) -> str {
+    if s.rolled_to > local_day { s.rolled_to.clone() } else { local_day.clone() }
+}
+
+/// The entry to write at midnight, on wake, on launch and on focus. None when the day was already rolled.
+pub fn State.roll_due(s: State, now: i64, zone: Zone) -> Option<Change> {
+    let day = zone.day(now)
+    if day <= s.rolled_to { return .None }
+    .Some(.DayRolled(Rolled { day, start_at: zone.ms(at_time(zone.local(now).date, 0, 0)) }))
+}
+
+priv fn roll(mut s: State, r: Rolled) -> Touched {
+    if r.day <= s.rolled_to { return .Nothing }
+    s.rolled_to = r.day.clone()
+    let ids: Vec<str> = []
+    let all: [Item] = s.items.values_view_mut()
+    for item in mut all {
+        let .Some(from) = item.today_date.clone() else { continue }
+        if item.status != Status.Open || from >= r.day { continue }
+        // The badge counts real days, so a weekend with the Mac off is two or three, not one.
+        item.rolled_days += days_between(from, r.day).to_u64()
+        item.today_date = .Some(r.day.clone())
+        if item.due_at is .Some(at) && at < r.start_at { item.due_at = .None; item.due_has_time = false }
+        ids.push(item.id.clone())
+    }
+    if ids.is_empty() { return .Nothing }
+    ids.sort()
+    .Items(ids)
+}
+
+/// Today's list in the order it is shown: open first, then by `sort_key`, then oldest first.
+pub fn State.on_today(s: State, day: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for item in s.items.values_view() {
+        if item.status == Status.Archived { continue }
+        if item.today_date is .Some(d) && d == day { out.push(item.clone()) }
+    }
+    out.sort_by { a, b =>
+        if a.status != b.status { if a.status == Status.Open { .Less } else { .Greater } }
+        else if a.sort_key != b.sort_key { a.sort_key.cmp(b.sort_key) }
+        else { a.id.cmp(b.id) }
+    }
+    out
+}

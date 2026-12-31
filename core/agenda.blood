@@ -1,0 +1,91 @@
+/// Which meeting is on now or next, and the countdown. The calendar is only ever read.
+namespace brain
+
+@derive(Copy, Eq, Show)
+pub enum Reply { Accepted, Tentative, NoAnswer, Declined }
+
+@derive(Eq)
+pub struct Event {
+    pub id: str
+    pub title: str
+    pub start_at: i64
+    pub end_at: i64
+    pub all_day: bool = false
+    pub reply: Reply = .Accepted
+    pub people: u64 = 0
+    /// Names, for the people the app knows. Addresses are only used to find a name.
+    pub guests: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Near { Later, TenMinutes, FiveMinutes }
+
+@derive(Eq)
+pub enum Slot { Nothing, Now(Event), Next(Event, Near) }
+
+@derive(Eq)
+pub struct Agenda { pub slot: Slot, pub also: Vec<Event>, pub later: Vec<Event> }
+
+const MINUTE: i64 = 60_000
+
+/// `also` holds meetings that overlap the chosen one. `later` holds the rest of the day in order.
+pub fn agenda(events: Vec<Event>, now: i64, zone: Zone) -> Agenda {
+    let today = zone.day(now)
+    let left: Vec<Event> = []
+    for e in events {
+        if e.all_day || e.reply == Reply.Declined || e.end_at <= now || e.start_at >= e.end_at { continue }
+        if e.start_at > now && zone.day(e.start_at) != today { continue }
+        left.push(e.clone())
+    }
+    left.sort_by { a, b => if a.start_at != b.start_at { a.start_at.cmp(b.start_at) } else { a.id.cmp(b.id) } }
+    if left.is_empty() { return Agenda { slot: .Nothing, also: [], later: [] } }
+
+    // Now if any has started. Otherwise everything that starts with the next one.
+    let from = if left[0].start_at <= now { now } else { left[0].start_at }
+    let best = left[0].clone()
+    for e in left { if e.start_at <= from && better(e, best) { best = e.clone() } }
+    let also: Vec<Event> = []
+    let later: Vec<Event> = []
+    for e in left {
+        if e.id == best.id { continue }
+        if e.start_at <= from { also.push(e.clone()) } else { later.push(e.clone()) }
+    }
+    if best.start_at <= now { return Agenda { slot: .Now(best), also, later } }
+    let wait = best.start_at - now
+    let near: Near = if wait <= 5 * MINUTE { .FiveMinutes } else if wait <= 10 * MINUTE { .TenMinutes } else { .Later }
+    Agenda { slot: .Next(best, near), also, later }
+}
+
+/// The accepted one, then the one with fewer people.
+priv fn better(a: Event, b: Event) -> bool {
+    let x = a.reply == Reply.Accepted
+    let y = b.reply == Reply.Accepted
+    if x != y { x } else { a.people < b.people }
+}
+
+/// The meeting a new note belongs to: the one on now, or one that starts within 5 minutes.
+pub fn Agenda.link(a: Agenda) -> Option<str> {
+    match a.slot {
+        .Now(e) => .Some(e.id.clone()),
+        .Next(e, near) => if near == Near.FiveMinutes { .Some(e.id.clone()) } else { .None },
+        .Nothing => .None,
+    }
+}
+
+/// `in 1 hour 30 min`. Rounds up, so it never says a meeting is closer than it is.
+pub fn until(ms: i64) -> str {
+    if ms <= 0 { return "now" }
+    let n = (ms + MINUTE - 1) / MINUTE
+    let h = n / 60
+    let m = n % 60
+    let hours = if h == 0 { "" } else if h == 1 { " 1 hour" } else { " $h hours" }
+    let minutes = if m == 0 { "" } else { " $m min" }
+    "in$hours$minutes"
+}
+
+/// `4:07`, for the last five minutes.
+pub fn countdown(ms: i64) -> str {
+    if ms <= 0 { return "now" }
+    let s = (ms + 999) / 1000
+    "${s / 60}:${two((s % 60).to_u64())}"
+}

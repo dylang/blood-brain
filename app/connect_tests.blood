@@ -1,0 +1,143 @@
+/// Connections: every failure on every card, what the person sees, and what is kept.
+namespace blood_brain
+
+/// The errand the app just sent, by its ticket. 0 means none.
+fn sent(mut a: App) -> u64 {
+    let out: u64 = 0
+    for e in move std.mem.take(mut a.effects) {
+        if e is .Reach(x) { out = match x { .Mac { ticket, .. } => ticket, .File { ticket, .. } => ticket, .Reminders { ticket } => ticket, .Claude { ticket } => ticket, _ => 0 } }
+    }
+    out
+}
+
+fn back(mut a: App, ticket: u64, passed: u64, why: Option<blood_link.Why>, move events: Vec<brain.Event>) {
+    a.act(.Told(.Back { ticket, report: blood_link.Report { passed, why, code: "x" }, events }))
+}
+
+const SHOWN: str = "page>panes>left>connect>"
+fn on_card(a: App, c: Card, path: str) -> str { says(a, .Main, "$SHOWN${card_key(c)}>$path") }
+
+test "each connection forced into each failure says which step failed and offers the next choice" {
+    provide { std.sys.MemFs } {
+        for why in [blood_link.Why.PermissionOff, .SignedOut, .Offline, .RateLimited] {
+            let (a, _) = fresh()?
+            a.links.calendar = .Mac
+            a.links.phone = .Reminders
+            a.act(.Go(.Connect))
+            for c in CARDS {
+                a.act(.Test(c))
+                let ticket = sent(mut a)
+                assert ticket > 0 && a.is_testing(c) && on_card(a, c, "head>standing").contains("Testing")
+                back(mut a, ticket, 1, .Some(why), [])
+                assert on_card(a, c, "head>standing").contains("Not working")
+                assert on_card(a, c, "steps0>s0>t").contains(steps(a.using(c))[0])
+                assert on_card(a, c, "problem>t").contains(advice(a.using(c), why))
+                assert on_card(a, c, "problem>do>backup").contains("Use ${use_name(backup(a.using(c)) ?? a.using(c))}")
+                assert a.details(c).contains("Step 2 of 3 failed") && a.details(c).contains("Code: ${plain("$why")}, x")
+            }
+            assert says(a, .Main, "${SHOWN}all>n").contains("0 of 3 working")
+            // The panel says so too, and the notes are still there.
+            assert says(a, .Panel, "body>down>t").contains("Calendar is not responding") && a.owed.len() > 0
+            a.act(.FixCalendar)
+            assert a.tab == Tab.Connect
+            // The next choice down needs nothing from outside, and only for the card that was pressed.
+            a.act(.Use(.Ai(.Search)))
+            assert a.works(.Ai) && !a.works(.Phone) && a.links.calendar == Calendar.Mac
+        }
+    }
+}
+
+test "what needs nothing from outside works from the start" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        assert a.works(.Calendar) && a.works(.Phone) && !a.works(.Ai)
+        a.act(.Go(.Connect))
+        assert says(a, .Main, "${SHOWN}all>n").contains("2 of 3 working")
+    }
+}
+
+test "a connection that worked before stopped working, and its meetings stay" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        a.act(.Use(.Calendar(.File)))
+        assert a.meetings.is_empty()
+        back(mut a, sent(mut a), 2, .None, [event("x1", "Vendor call", 30, 60)])
+        assert a.works(.Calendar) && a.meetings.len() == 1 && !a.calendar_down()
+        a.act(.Test(.Calendar))
+        back(mut a, sent(mut a), 0, .Some(.NotFound), [])
+        assert a.standing(.Calendar) == "Stopped working" && a.meetings.len() == 1 && a.calendar_down()
+        // Back to the sample, and everything is as it was.
+        a.act(.Use(.Calendar(.Sample)))
+        assert a.works(.Calendar) && !a.calendar_down() && a.meetings.len() == 5
+    }
+}
+
+test "an answer about a source that was changed since is not used, and a lost one is given up" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        a.act(.Use(.Calendar(.Mac)))
+        let old = sent(mut a)
+        a.act(.Use(.Calendar(.File)))
+        let new = sent(mut a)
+        assert old != new
+        back(mut a, old, 3, .None, [event("x1", "From the old one", 30, 60)])
+        assert a.meetings.is_empty() && a.is_testing(.Calendar)
+        a.now += 60_000
+        a.act(.Tick)
+        assert !a.running.any(|r| r.ticket == new) && a.links.calendar_test is .Some(t) && t.why == .Some(.TimedOut)
+        back(mut a, new, 2, .None, [event("x1", "Too late", 30, 60)])
+        assert a.meetings.is_empty()
+    }
+}
+
+test "the calendar is read again by itself, quietly, and never more often than needed" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        a.act(.Use(.Calendar(.Mac)))
+        back(mut a, sent(mut a), 3, .None, [])
+        a.act(.Tick)
+        assert sent(mut a) == 0
+        a.now += 6 * 60_000
+        a.act(.Tick)
+        let quiet = false
+        let ticket: u64 = 0
+        for e in move std.mem.take(mut a.effects) { if e is .Reach(.Mac { ticket: t, quiet: q, .. }) { ticket = t; quiet = q } }
+        // A quiet one shows no Testing, and never makes macOS ask a question.
+        assert ticket > 0 && quiet && !a.is_testing(.Calendar)
+        back(mut a, ticket, 3, .None, [event("x1", "New one", 30, 60)])
+        assert a.meetings.len() == 1
+    }
+}
+
+test "the sample calendar file is read back with its people, every day" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        std.sys.Fs.write_durable("/v/$SAMPLE_FILE", std.bytes.of_str(sample_file(zone(), LATE)).view_of(), .Ordered)?
+        // A week later the same meetings are there.
+        for days in [0i64, 7] {
+            a.now = LATE + days * 86_400_000
+            a.links = Links {}
+            a.act(.Use(.Calendar(.File)))
+            let from = a.zone.ms(brain.at_time(a.zone.local(a.now).date, 0, 0))
+            let (report, events) = blood_link.check_file("/v/$SAMPLE_FILE", from, from + 86_400_000, zone())
+            assert report.why is .None && events.len() == 5
+            let ticket = sent(mut a)
+            a.act(.Told(.Back { ticket, report, events }))
+            assert a.cal.len() == 5 && a.meeting(a.cal[1].id) is .Some(m) && m.title == "Architecture weekly (file)" && m.people == ["maya-lindqvist", "tomas-vega"] && a.clock(m.start_at) == "10:30 AM"
+        }
+    }
+}
+
+test "choices and results are kept beside the notes, and a broken file means the first choices" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        a.act(.Use(.Ai(.Search)))
+        let kept: Option<Links> = .None
+        for j in move std.mem.take(mut a.jobs) { if j is .KeepLinks { links } { kept = .Some(links) } }
+        assert kept is .Some(l) && l == a.links
+        std.sys.Fs.write_durable("/v/connections.json", std.bytes.of_str(std.json.encode(a.links)).view_of(), .Ordered)?
+        assert read_links("/v") == a.links && read_links("/v").ai == Ai.Search
+        std.sys.Fs.write_durable("/v/connections.json", std.bytes.of_str("{\"calendar\":\"moon\"").view_of(), .Ordered)?
+        assert read_links("/v") == Links {}
+    }
+}

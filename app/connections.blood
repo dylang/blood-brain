@@ -1,0 +1,108 @@
+/// The Connections page: one card for each, all on one page, tested in any order.
+namespace blood_brain
+
+pub fn connections(mut v: ui.View<Msg>, a: App, room: f32) {
+    v.scroll("connect", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: PAD, top: 4.0, right: PAD, bottom: 18.0 } }) { mut v =>
+        let n: u64 = 0
+        for c in CARDS { if a.works(c) { n += 1 } }
+        v.row("all", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text("n", "$n of ${CARDS.len} working", v.style(ink(14.0, ui.FACE_REGULAR, quiet())))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            text_button(mut v, "test", "Test all", "", true, .TestAll)
+        }
+        for c in CARDS { connection(mut v, a, c, room) }
+        let st = card(a.look, false)
+        st.pad = ui.Insets.xy(16.0, 14.0)
+        v.row("guard", ui.Box { gap: 12.0, align: .Center, style: v.style(st) }) { mut v =>
+            v.stack("icon", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 9.0, bg: .Some(light(0.08)) }) }) { mut v => v.system_symbol("s", "hand.raised", 38.0, 17.0, 1, .Color { color: amber() }) }
+            v.col("name", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                v.text("k", "Private content check", v.style(small()))
+                v.text("n", if a.blocked.is_empty() { "No blocked words yet" } else if a.blocked.len() == 1 { "1 blocked word" } else { "${a.blocked.len()} blocked words" }, v.style(ink(15.0, ui.FACE_SEMIBOLD, paper())))
+                v.text_box("w", "Holds a line with a phone number, an account number or a word on your list, until you change it", .Fill, .Hug, v.style(small()))
+            }
+            text_button(mut v, "list", "Show the list", "", false, .Reveal(BLOCKED_FILE))
+        }
+        v.text_box("rule", "For now, only things made for testing are read: a calendar, a list or a file named “${blood_link.SAMPLE}”. Blood Brain never changes a calendar.", .Fill, .Hug, v.style(small()))
+    }
+}
+
+pub fn card_key(c: Card) -> str { match c { .Calendar => "Calendar", .Phone => "Phone", .Ai => "Ai" } }
+
+priv fn connection(mut v: ui.View<Msg>, a: App, c: Card, room: f32) {
+    let u = a.using(c)
+    let t = a.tested(c)
+    let busy = a.is_testing(c)
+    let bad = !busy && t is .Some(x) && x.why is .Some(_)
+    let st = card(a.look, false)
+    st.pad = ui.Insets.xy(16.0, 14.0)
+    if bad { st.border = .Some(amber().with_alpha(0.7)) }
+    v.col(card_key(c), ui.Box { gap: 10.0, style: v.style(st) }) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            let (symbol, tone) = match c { .Calendar => ("calendar", blue()), .Phone => ("checklist", rose()), .Ai => ("sparkles", violet()) }
+            v.stack("icon", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 9.0, bg: .Some(light(0.08)) }) }) { mut v => v.system_symbol("s", symbol, 38.0, 17.0, 1, .Color { color: tone }) }
+            v.col("name", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                v.text("k", card_name(c), v.style(small()))
+                v.text("n", use_name(u), v.style(ink(15.0, ui.FACE_SEMIBOLD, paper())))
+            }
+            v.text("standing", a.standing(c), v.style(ink(13.0, ui.FACE_REGULAR, if bad { amber() } else if a.works(c) && !busy { teal() } else { quiet() })))
+            text_button(mut v, "change", if a.changing == .Some(c) { "Close" } else { "Change" }, "", false, .Change(c))
+            text_button(mut v, "test", if t is .Some(_) { "Test again" } else { "Test" }, "", false, .Test(c))
+        }
+        if a.changing == .Some(c) { choice_list(mut v, a, c); return }
+        let all = steps(u)
+        let widths: Vec<f32> = []
+        let labels: Vec<str> = []
+        for i in 0..all.len() {
+            let label = if bad && t is .Some(x) && x.passed == i { "${all[i]} failed" } else { all[i].clone() }
+            widths.push(v.measure_text(label, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 20.0)
+            labels.push(label)
+        }
+        let passed = if busy { 0 } else if t is .Some(x) { x.passed } else if needs_nothing(u) { all.len() } else { 0 }
+        for (from, to) in wrap(widths, 18.0, room - 2.0 * PAD - 34.0) {
+            v.row("steps$from", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                for i in from..to {
+                    let failed = bad && i == passed
+                    let tone = if failed { amber() } else if i < passed { teal() } else { quiet() }
+                    v.row("s$i", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        v.system_symbol("i", if failed { "xmark" } else if i < passed { "checkmark" } else { "circle" }, 16.0, 10.0, 1, .Color { color: tone })
+                        v.text("t", labels[i], v.style(ink(13.0, ui.FACE_REGULAR, if i < passed { paper() } else { tone })))
+                    }
+                }
+            }
+        }
+        if a.asking.contains(c) { v.text_box("ask", "macOS is asking whether Blood Brain may do this. Answer it there and the test goes on.", .Fill, .Hug, v.style(small())) }
+        if !busy && !bad && t is .Some(x) && !x.about.is_empty() { v.text_box("about", "${x.about}.", .Fill, .Hug, v.style(small())) }
+        if c == Card.Phone && !busy && !bad && a.syncs() { v.text_box("step", "${a.sync_words()}.", .Fill, .Hug, v.style(small())) }
+        if bad && t is .Some(x) && x.why is .Some(why) { problem_box(mut v, a, c, u, why) }
+    }
+}
+
+priv fn problem_box(mut v: ui.View<Msg>, a: App, c: Card, u: Use, why: blood_link.Why) {
+    v.col("problem", ui.Box { gap: 10.0, style: v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(14.0, 12.0), bg: .Some(ui.Color.from_rgb(0x3B2A14, 1.0)) }) }) { mut v =>
+        v.text_box("t", advice(u, why), .Fill, .Hug, v.style(body()))
+        if a.calendar_down() && c == Card.Calendar && !a.cal.is_empty() { v.text_box("old", "Meetings read earlier today are still shown.", .Fill, .Hug, v.style(small())) }
+        v.row("do", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if backup(u) is .Some(b) { text_button(mut v, "backup", "Use ${use_name(b)}", "", false, .Use(b)) }
+            if why == blood_link.Why.PermissionOff && u != Use.Calendar(.File) { text_button(mut v, "settings", "Open System Settings", "", false, .Link(if c == Card.Phone { PRIVACY_REMINDERS } else { PRIVACY_CALENDARS })) }
+            if u == Use.Calendar(.File) { text_button(mut v, "file", "Choose a file", "", false, .PickFile) }
+            if u == Use.Calendar(.Mac) && why == blood_link.Why.NoSample { text_button(mut v, "reveal", "Show the sample file", "", false, .Reveal(SAMPLE_FILE)) }
+            text_button(mut v, "copy", "Copy details", "", false, .CopyDetails(c))
+        }
+        if u == Use.Calendar(.Mac) && why == blood_link.Why.NoSample { v.text_box("how", "To make it from the sample file: in Calendar, choose File, New Calendar and name it “${blood_link.SAMPLE}”. Then open the file and pick that calendar.", .Fill, .Hug, v.style(small())) }
+    }
+}
+
+priv fn choice_list(mut v: ui.View<Msg>, a: App, c: Card) {
+    v.col("choices", ui.Box { gap: 6.0 }) { mut v =>
+        for u in choices(c) {
+            let on = a.using(c) == u
+            v.row(use_name(u), ui.Box { gap: 12.0, align: .Center, style: v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(12.0, 9.0), bg: .Some(if on { ui.Color.from_rgb(0x4A1D29, 1.0) } else { light(0.05) }), hover_bg: .Some(if on { ui.Color.from_rgb(0x4A1D29, 1.0) } else { light(0.11) }), border_w: 1.0, border: .Some(if on { ui.Color.from_rgb(0xA83A4C, 1.0) } else { ui.Color.clear() }) }) }) { mut v =>
+                v.text("n", use_name(u), v.style(ink(14.0, ui.FACE_MEDIUM, paper())))
+                v.text_box("w", use_words(u), .Fill, .Hug, v.style(small()))
+            }
+            v.on_click(.Use(u))
+            v.describe_radio(on)
+        }
+        if c == Card.Calendar { text_button(mut v, "file", "Choose another calendar file", "", false, .PickFile) }
+    }
+}

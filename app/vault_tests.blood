@@ -1,0 +1,201 @@
+namespace blood_brain
+
+/// Monday, December 28, 2026, 10:42 AM in New York.
+const NOW: i64 = 1798472520000
+const DAY: i64 = 86_400_000
+
+fn zone() -> brain.Zone { brain.Zone.fixed(-18000) }
+
+fn line(v: Vault, id: str, text: str, meeting: Option<str>) -> brain.Change {
+    .ItemUpsert(v.state.capture(id, brain.parse(text, NOW, zone(), .None), NOW, zone(), meeting))
+}
+
+/// A vault with one of everything, settled.
+fn sample(dir: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    let v = Vault.open(dir, "mac", zone())?
+    v.roll(NOW)?
+    v.save([
+        .EntityUpsert(brain.Entity { slug: "maya-lindqvist", kind: .Person, name: "Maya Lindqvist", role: "IT support lead" })
+        .EntityUpsert(brain.Entity { slug: "nexus", kind: .Project, name: "Nexus" })
+        .MeetingNotes(brain.Meeting { id: "arch", title: "Architecture weekly", day: "2026-12-28", start_at: NOW, end_at: NOW + 2_700_000, people: ["maya-lindqvist"] })
+    ], NOW)?
+    v.save([line(v, "a", "send @maya-lindqvist the plan by 4pm today", .None)], NOW)?
+    v.save([line(v, "b", "Nexus access steps\n1. Ask @maya-lindqvist\n2. File the form for #nexus", .Some("arch"))], NOW)?
+    v.save([line(v, "c", "call the café today", .None)], NOW)?
+    v.save([.ItemDone(brain.SetDone { id: "c", done: true, at: NOW })], NOW)?
+    v.settle(NOW)?
+    v
+}
+
+/// Every file except the log, as `path: text`. The search index is compared by asking it.
+fn files(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = ""
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    names.sort()
+    for n in names {
+        let path = "$dir/$n"
+        if n == ".index" || n == "oplog" || n.ends_with(".lock") { continue }
+        if std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir { out.push(files(path)?) }
+        else { out.push("$path: ${std.sys.Fs.read_text(path)?}\n") }
+    }
+    out
+}
+
+fn found(v: Vault, q: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let ids: Vec<str> = []
+    for x in v.search(q, 12)? { ids.push(x.id.clone()) }
+    std.text.join(ids, " ")
+}
+
+test "delete the index and the Markdown, and get it all back" {
+    provide { std.sys.MemFs } {
+        let v = sample("/v")?
+        let before = files("/v")?
+        assert before.contains("- [ ] Send Maya Lindqvist the plan by 4pm today _(4:00 PM)_ <!-- id:a -->")
+        assert before.contains("/v/entities/people/maya-lindqvist.md") && before.contains("/v/entities/projects/nexus.md") && before.contains("/v/meetings/2026-12-28-architecture-weekly.md")
+        assert found(v, "cafe")? == "c" && found(v, "maya")?.len() == 3 && found(v, "maya zebra")? == ""
+
+        for gone in ["/v/.index", "/v/items", "/v/entities", "/v/meetings"] { std.sys.Fs.remove_tree(gone)? }
+        std.sys.Fs.remove("/v/today.md")?
+        let w = Vault.open("/v", "mac", zone())?
+        w.settle(NOW)?
+        assert w.state == v.state && w.search_ok && w.bad.is_empty() && w.conflicts.is_empty()
+        assert files("/v")? == before
+        assert found(w, "cafe")? == "c" && found(w, "form nexus")? == "b"
+    }
+}
+
+test "a damaged or old index is rebuilt" {
+    provide { std.sys.MemFs } {
+        let v = sample("/v")?
+        std.sys.write_text("/v/.index/brain.sqlite", "not a database")?
+        let w = Vault.open("/v", "mac", zone())?
+        w.settle(NOW)?
+        assert w.search_ok && found(w, "cafe")? == "c"
+        // The app stopped after the log was written.
+        w.save([line(w, "d", "kiln is hot", .None)], NOW)?
+        let x = Vault.open("/v", "mac", zone())?
+        x.settle(NOW)?
+        assert found(x, "kiln")? == "d" && v.state != x.state
+    }
+}
+
+test "search follows edits, archive and undo, and typed text is never a command" {
+    provide { std.sys.MemFs } {
+        let v = sample("/v")?
+        let .Some(c) = v.state.items.lookup("c") else { assert false; return }
+        c.clean_text = "Call the bakery"
+        v.save([.ItemUpsert(c)], NOW)?
+        v.settle(NOW)?
+        assert found(v, "cafe")? == "" && found(v, "bak")? == "c"
+        v.save([.ItemArchived(brain.SetArchived { id: "c", archived: true })], NOW)?
+        v.settle(NOW)?
+        assert found(v, "bakery")? == "" && !std.sys.Fs.read_text("/v/today.md")?.contains("bakery")
+        v.save([.ItemArchived(brain.SetArchived { id: "c", archived: false })], NOW)?
+        v.settle(NOW)?
+        assert found(v, "bakery")? == "c"
+        for q in ["\"", "* OR *", "a AND", "text:x NEAR(", "'; DROP TABLE items; --", ""] { let _ = found(v, q)? }
+    }
+}
+
+test "an edit made in another editor reaches the log and every page, once" {
+    provide { std.sys.MemFs } {
+        let v = sample("/v")?
+        let text = std.sys.Fs.read_text("/v/today.md")?
+        std.sys.write_text("/v/today.md", "- [ ] Water the plants\n${text.replace("- [ ] Send", "- [x] Send")}")?
+        // The change also arrives while the app has news of its own for that page.
+        v.save([line(v, "d", "book a room today", .None)], NOW)?
+        v.settle(NOW)?
+        let .Some(a) = v.state.items.lookup("a") else { assert false; return }
+        assert a.status == brain.Status.Done && v.state.items.len() == 5 && v.conflicts.is_empty()
+        assert std.sys.Fs.read_text("/v/today.md")?.contains("Book a room") && found(v, "plants")?.len() == 26
+        assert std.sys.Fs.read_text("/v/entities/people/maya-lindqvist.md")?.contains("- [x] Send")
+        let count = v.state.count
+        let w = Vault.open("/v", "mac", zone())?
+        w.settle(NOW)?
+        assert w.state == v.state && w.state.count == count
+    }
+}
+
+test "an unclear edit keeps your file, and clears once it is fixed" {
+    provide { std.sys.MemFs } {
+        let v = sample("/v")?
+        let text = std.sys.Fs.read_text("/v/today.md")?
+        let mine = text.replace(" <!-- id:a -->", " and the kiln")
+        std.sys.write_text("/v/today.md", mine)?
+        let w = Vault.open("/v", "mac", zone())?
+        w.settle(NOW)?
+        assert w.conflicts.len() == 1 && w.conflicts[0].path == "today.md" && w.conflicts[0].why == brain.Unclear.LostId
+        assert std.sys.Fs.read_text("/v/today.md")? == mine && w.state == v.state
+        assert std.sys.Fs.read_text("/v/today.conflict.md")?.contains("<!-- id:a -->")
+        std.sys.write_text("/v/today.md", text)?
+        let x = Vault.open("/v", "mac", zone())?
+        x.settle(NOW)?
+        assert x.conflicts.is_empty() && !std.sys.Fs.exists("/v/today.conflict.md")?
+        // A file that is not even text is kept too.
+        std.sys.Fs.write("/v/today.md", [0xff, 0xfe, 0x00])?
+        let y = Vault.open("/v", "mac", zone())?
+        y.settle(NOW)?
+        assert y.conflicts.len() == 1 && std.sys.Fs.read("/v/today.md")?.len() == 3
+    }
+}
+
+test "midnight moves the list, and a second launch that day changes nothing" {
+    provide { std.sys.MemFs } {
+        let _ = sample("/v")?
+        let v = Vault.open("/v", "mac", zone())?
+        v.roll(NOW + DAY)?
+        v.settle(NOW + DAY)?
+        let text = std.sys.Fs.read_text("/v/today.md")?
+        assert text.contains("Tuesday, December 29") && text.contains("_(carried 1 day)_ <!-- id:a -->") && !text.contains("id:c")
+        let count = v.state.count
+        v.roll(NOW + DAY + 1000)?
+        assert v.state.count == count
+    }
+}
+
+test "lines that cannot be read are kept, named by place, and stop the Markdown from being rewritten" {
+    provide { std.sys.MemFs } {
+        let _ = sample("/v")?
+        let path = "/v/oplog/mac-2026-12.jsonl"
+        let log = std.sys.Fs.read_text(path)?
+        let broken = log.replace("{\"v\":1,\"hlc\":\"1798472520000-0001-mac\"", "{\"v\":1,\"hlc:\"1798472520000-0001-mac\"")
+        assert broken != log
+        std.sys.write_text(path, broken)?
+        let before = files("/v")?
+        let v = Vault.open("/v", "mac", zone())?
+        v.settle(NOW)?
+        assert v.bad.len() == 1 && v.bad[0].line == 2 && v.bad[0].file == "mac-2026-12.jsonl"
+        assert files("/v")? == before && std.sys.Fs.read_text(path)? == broken
+        // A newer app's log is not opened at all.
+        std.sys.write_text(path, log.replace("\"op\":\"item.done\"", "\"op\":\"item.sparkle\""))?
+        let refused = try { let _ = Vault.open("/v", "mac", zone())?; false } catch { VaultError.NewerLog => true, _ => false }
+        assert refused
+    }
+}
+
+test "a new, empty vault can be opened again and written to by hand" {
+    provide { std.sys.MemFs } {
+        for _ in 0..2 {
+            let v = Vault.open("/v", "mac", zone())?
+            v.settle(NOW)?
+            assert v.conflicts.is_empty() && v.search_ok
+        }
+        std.sys.write_text("/v/today.md", "${std.sys.Fs.read_text("/v/today.md")?}- [ ] First line\n")?
+        let w = Vault.open("/v", "mac", zone())?
+        w.settle(NOW)?
+        assert w.conflicts.is_empty() && w.state.items.len() == 1 && found(w, "first")?.len() == 26
+    }
+}
+
+test "only one app at a time" {
+    provide { std.sys.MemFs } {
+        let lock = lock_vault("/v")?
+        let busy = try { let second = lock_vault("/v")?; std.sys.Fs.Lock.release(move second); false } catch { VaultError.Busy => true, _ => false }
+        std.sys.Fs.Lock.release(move lock)
+        assert busy
+        let again = lock_vault("/v")?
+        std.sys.Fs.Lock.release(move again)
+    }
+}

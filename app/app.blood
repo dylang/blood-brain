@@ -1,0 +1,1536 @@
+/// What the app knows and how it reacts. No window, no disk, no clock: messages go in, jobs and effects come out.
+namespace blood_brain
+
+@derive(Copy, Eq, Show) pub enum Tab { Stream, Ask, Meetings, Find, Work, Connect }
+@derive(Copy, Eq, Show) pub enum Win { Main, Panel }
+/// The three places a row can be in the main window, and the panel.
+@derive(Copy, Eq, Show) pub enum Side { Know, Owe, Today, Page, Work, Panel }
+
+/// The row the keyboard is on. `id` is an item, or `f:` and a field of the open person.
+@derive(Eq) pub struct Pick { pub side: Side, pub id: str }
+
+@derive(Copy, Eq, Show)
+pub enum Press { Cmd(u32), Ch(u32), Enter, CmdEnter, Tab, BackTab, Esc, Up, Down, Left, Right, Earlier, Later, Space }
+
+pub const MAIN_BOX: u32 = 1
+pub const PANEL_BOX: u32 = 2
+pub const FILTER_BOX: u32 = 3
+pub const TEXT_BOX: u32 = 4
+pub const DUE_BOX: u32 = 5
+pub const FIND_BOX: u32 = 6
+
+/// A place to come back to. The last 50 are kept.
+@derive(Eq) pub struct Place { pub tab: Tab, pub person: str, pub filter: str, pub scroll: (f32, f32) }
+const PLACES: u64 = 50
+/// Rows shown at first, and added by each Show more.
+pub const PAGE: u64 = 60
+/// Notes per person that the filter looks through.
+const NOTES_MAX: u64 = 200
+/// After this many days the review suggests taking an item off Today.
+pub const STALE_DAYS: u64 = 3
+
+@derive(Eq) pub enum Target { Item(str), Name(str), Role(str), Detail(str, u64), Note(str), Remind(str), NewEntity(brain.TagKind) }
+
+pub struct Edit {
+    pub target: Target
+    pub side: Side
+    pub text: str
+    pub caret: u64
+    pub kind: brain.Kind = .Action
+    pub due: str = ""
+    due_was: str = ""
+    pub tags: Vec<brain.Tag> = []
+    pub find: str = ""
+    pub found: Vec<brain.Hit> = []
+    /// The box that has the keyboard.
+    pub at: u32 = TEXT_BOX
+    pub problem: str = ""
+}
+
+/// A person, project or meeting offered after `@`, `#` or `~`.
+pub struct Offer { pub kind: brain.TagKind, pub slug: str, pub name: str, pub why: str, pub fresh: bool = false }
+
+@derive(Copy, Eq, Show) pub enum Do {
+    Copy, Edit, Check, Pin, Switch, Delete, Remind
+    /// The choices after Remind: minutes from now, or one of the meetings in `Menu.soon`.
+    In(i64), Soon(u64), Tomorrow, Custom, NoReminder
+}
+pub struct Menu { pub pick: Pick, pub choices: Vec<Do>, pub at: u64 = 0, pub x: f32, pub y: f32, pub soon: Vec<brain.Meeting> = [] }
+/// A row on its way to the other list of Stream. `over` is the list it would drop into.
+pub struct Carry { pub id: str, pub x: f32, pub y: f32, pub over: Option<Side> }
+pub struct Toast { pub text: str, pub undo: Vec<brain.Change>, pub ends_ns: u64 }
+
+/// What the window must do for the app.
+pub enum Effect { Copy(brain.Copied), Open(str), Show(Win), Ring { id: str, text: str }, Reach(Errand), PickFile, Reveal(str), Quit }
+
+struct Waiting { ticket: u64, draft: str, kind: Option<brain.Kind>, person: str }
+
+pub enum Msg {
+    Blank, Hold
+    Press { win: Win, key: Press }
+    Heard { win: Win, at: u32, all: Vec<Heard> }
+    Told(Done), Tick, Window { win: Win, focused: bool }, Close(Win), Panel, ShowMain
+    Go(Tab), Back, Forward, Person(str)
+    Type(u32), Kind, Unlink, Offer(u64), More
+    Select(Pick), Check(str), Pin(str), Edit(Pick), Menu { pick: Pick, x: f32, y: f32 }, Do(Do), MenuOff
+    RemindMenu(Pick), RingTime, RingOff(str), RingLater(str), RingDone(str)
+    Prepare(str), Beat
+    Test(Card), TestAll, Change(Card), Use(Use), PickFile, File(str), CopyDetails(Card), Reveal(str), FixCalendar
+    NoDue, Untag(u64), Tag(u64), Save, Cancel, Delete
+    Drag { id: str, hour: u64 }, Drop { id: str, hour: u64 }, DragOff, Carry(Carry), Switch(str)
+    Keep(str), NotToday(str), KeepAll
+    Undo, ToastOver, GlowOver, Keys, Link(str), FixKeys, HideNotice(u64)
+}
+
+pub struct App {
+    pub state: brain.State
+    pub zone: brain.Zone
+    pub now: i64
+    pub now_ns: u64 = 0
+    pub minute_ns: u64 = 0
+    /// Fresh random numbers for the next ID, put here by the window each turn.
+    pub luck: (u64, u64)
+    pub sample: bool = false
+    pub ready: bool = false
+    pub look: Look = Look {}
+    pub taken: bool = false
+    pub liquid: bool = false
+    /// Draw the text of the boxes too. For pictures, where Apple's boxes are not there.
+    pub plain: bool = false
+    /// The height of the text in each box, by box number.
+    /// Where the day plan was last drawn, for dropping an item on it.
+    pub plan_at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Where the two lists of the tab were last drawn, for dropping a row on them.
+    pub lists_at: (ui.Rect, ui.Rect)
+    /// How far a text box is from where it should be. Only measured by the scripted checks.
+    pub off: f32 = 0.0
+    pub tall: [f32; 7] = [0.0; 7]
+
+    pub tab: Tab = .Stream
+    /// What is open in Find: `person/`, `project/`, `note/` or `meeting/`, then its slug or ID.
+    pub person: str = ""
+    pub back: Vec<Place> = []
+    /// How far the two lists of this tab are scrolled, told by the window. `scroll_to` asks it to move them.
+    pub scroll: (f32, f32)
+    pub scroll_to: Option<(f32, f32)> = .None
+    pub ahead: Vec<Place> = []
+
+    /// One unfinished line, shared by the main window and the panel.
+    pub draft: str = ""
+    pub caret: u64 = 0
+    pub kind: Option<brain.Kind> = .None
+    /// The meeting the person chose not to link to.
+    pub unlinked: str = ""
+    pub offers: Vec<Offer> = []
+    pub offer: u64 = 0
+    /// Until when the chosen suggestion glows.
+    pub glow_ns: Option<u64> = .None
+    offers_shut: bool = false
+    /// Tags to save as typed, although a longer name starts the same.
+    exact: Set<str> = Set.new()
+
+    pub filter: str = ""
+    pub pick: Option<Pick> = .None
+    pick_at: u64 = 0
+    pub edit: Option<Edit> = .None
+    pub menu: Option<Menu> = .None
+    pub toast: Option<Toast> = .None
+    pub keys: bool = false
+    pub drag: Option<(str, u64)> = .None
+    pub carry: Option<Carry> = .None
+    /// Reminders on screen, by item, and the next one to come.
+    pub rings: Vec<str> = []
+    pub next_ring: Option<i64> = .None
+    pub ring_ns: Option<u64> = .None
+    rung: Set<str> = Set.new()
+    pub shown: u64 = PAGE
+
+    pub main: bool = true
+    /// Which windows were asked to close. All at once means quit.
+    pub main_shut: bool = false
+    pub panel_shut: bool = false
+    main_on: bool = false
+    panel_on: bool = false
+    pub panel_tall: f32 = 420.0
+    pub panel: bool = false
+    /// The box that should have the keyboard in each window. 0 is none. `turn` goes up when the app moves it.
+    pub main_box: u32 = MAIN_BOX
+    pub panel_box: u32 = PANEL_BOX
+    pub turn: u64 = 1
+    /// Goes up when the picked row should be scrolled into view.
+    pub reveal: u64 = 0
+    pub notices: Vec<str> = []
+
+    pub reviewed: str = ""
+    pub review: Vec<brain.Item> = []
+    kept: Set<str> = Set.new()
+
+    pub facts: Vec<brain.Item> = []
+    pub owed: Vec<brain.Item> = []
+    pub today: Vec<brain.Item> = []
+    pub saved: Vec<brain.Item> = []
+    pub hits: Vec<brain.Hit> = []
+    pub hit_notes: Vec<brain.Item> = []
+    pub hit_notes_all: u64 = 0
+    pub hit_done: Vec<brain.Item> = []
+    pub hit_done_all: u64 = 0
+    /// Everything finished, newest first.
+    pub work: Vec<brain.Item> = []
+    pub work_all: u64 = 0
+    pub hit_meetings: Vec<brain.Meeting> = []
+    pub about: Vec<brain.Item> = []
+    /// Today's meetings.
+    pub meetings: Vec<brain.Meeting> = []
+    pub links: Links = Links {}
+    pub running: Vec<Running> = []
+    pub sync: Sync = Sync {}
+    /// Words that must not be saved.
+    pub blocked: Vec<str> = []
+    /// Cards that wait for an answer to a question from macOS. The window keeps this.
+    pub asking: Vec<Card> = []
+    /// The card whose choices are open.
+    pub changing: Option<Card> = .None
+    errand: u64 = 0
+    /// What was last read from the calendar, unless that is the sample. It is never saved, except for a meeting a note belongs to.
+    pub cal: Vec<brain.Event> = []
+    /// The meeting to get ready for, and what is known about the people in it.
+    pub prep_for: str = ""
+    pub prep: Vec<brain.Item> = []
+    pub more_facts: bool = false
+    pub more_owed: bool = false
+
+    pub jobs: Vec<Job> = []
+    pub effects: Vec<Effect> = []
+    waiting: Vec<Waiting> = []
+    ticket: u64 = 0
+    looked: str = ""
+    notes: Map<str, Vec<brain.Note>> = Map.new()
+    noted: Map<str, Vec<str>> = Map.new()
+    /// When each note was saved or finished, its words, and whether it is finished. For Find.
+    lines: Map<str, (i64, str, bool)> = Map.new()
+}
+
+pub fn App.new(zone: brain.Zone, now: i64) -> App { App { state: brain.State.new(), zone: zone.clone(), now, luck: (1, 1), scroll: (0.0, 0.0), lists_at: (ui.Rect.zero(), ui.Rect.zero()) } }
+
+pub fn App.day(a: App) -> str { a.state.today(a.zone.day(a.now)) }
+
+// ---- lists ----
+
+/// Rebuilds the lists on screen. Only the newest rows are copied, so it stays quick with thousands of notes.
+pub fn App.refresh(mut a: App) {
+    let day = a.day()
+    a.today = a.state.on_today(day)
+    let facts: Vec<(i64, u64)> = []
+    let owed: Vec<(i64, u64)> = []
+    let work: Vec<(i64, u64)> = []
+    let local = a.zone.day(a.now)
+    let soonest = std.i64.MAX
+    let items = a.state.items.values_view()
+    for i in 0..items.len {
+        if items[i].status == brain.Status.Archived { continue }
+        if items[i].status == brain.Status.Done {
+            let at = items[i].done_at ?? items[i].created_at
+            work.push((at, i))
+            // What was finished today stays where it was, checked. Tomorrow it is only in Work Complete.
+            if a.zone.day(at) != local { continue }
+        } else if items[i].remind_at is .Some(at) && at < soonest { soonest = at }
+        if items[i].kind == brain.Kind.Action { owed.push((items[i].created_at, i)) } else { facts.push((items[i].created_at, i)) }
+    }
+    a.more_facts = facts.len() > a.shown
+    a.more_owed = owed.len() > a.shown
+    a.facts = a.newest(move facts, a.shown)
+    a.owed = a.newest(move owed, a.shown)
+    a.work_all = work.len()
+    a.work = a.newest(move work, a.shown)
+    a.next_ring = if soonest == std.i64.MAX { .None } else { .Some(soonest) }
+    a.ring_ns = if soonest == std.i64.MAX { .None } else { .Some(a.now_ns + std.num.max(soonest - a.now, 0).to_u64() * 1_000_000 + 1_000_000) }
+    let both: Vec<brain.Item> = []
+    for i in 0..std.num.min(3, a.facts.len()) { both.push(a.facts[i].clone()) }
+    for i in 0..std.num.min(3, a.owed.len()) { both.push(a.owed[i].clone()) }
+    both.sort_by { x, y => if x.created_at != y.created_at { y.created_at.cmp(x.created_at) } else { y.id.cmp(x.id) } }
+    both.truncate(3)
+    a.saved = both
+    a.meetings = []
+    for m in a.known() { if m.day == day { a.meetings.push(m.clone()) } }
+    a.meetings.sort_by { x, y => if x.start_at != y.start_at { x.start_at.cmp(y.start_at) } else { x.id.cmp(y.id) } }
+    a.review = []
+    if a.ready && a.reviewed < day {
+        for x in a.today { if x.status == brain.Status.Open && x.rolled_days > 0 && !a.kept.contains(x.id) { a.review.push(x.clone()) } }
+    }
+    a.refresh_prep()
+    a.refresh_people()
+    a.hold_pick()
+}
+
+/// The newest items from a list of when and where in the state.
+fn App.newest(a: App, move list: Vec<(i64, u64)>, most: u64) -> Vec<brain.Item> {
+    let items = a.state.items.values_view()
+    list.sort_by { x, y => if x.0 != y.0 { y.0.cmp(x.0) } else { items[y.1].id.cmp(items[x.1].id) } }
+    let out: Vec<brain.Item> = []
+    for i in 0..std.num.min(most, list.len()) { out.push(items[list[i].1].clone()) }
+    out
+}
+
+/// Notes by the tag they carry, kept ready because they are searched on every letter after an `@`.
+priv fn App.learn(mut a: App, x: brain.Item) {
+    a.forget(x.id)
+    if x.status == brain.Status.Archived { let _ = a.lines.remove(x.id); return }
+    let all = x.clean_text.clone()
+    for t in x.tags { all.push(" "); all.push(t.slug) }
+    a.lines.insert(x.id.clone(), (x.done_at ?? x.created_at, brain.note_of(x.id, all).plain, x.status == brain.Status.Done))
+    if x.tags.is_empty() { return }
+    let note = brain.note_of(x.id, x.clean_text)
+    let keys: Vec<str> = []
+    for t in x.tags {
+        let key = brain.entity_key(t)
+        a.notes.update_or_insert(key.clone(), || [note.clone()]) { mut list => if list.len() < NOTES_MAX { list.push(note.clone()) } }
+        keys.push(key)
+    }
+    a.noted.insert(x.id.clone(), keys)
+}
+
+priv fn App.forget(mut a: App, id: str) {
+    let .Some(keys) = a.noted.remove(id) else { return }
+    for key in keys {
+        let list = a.notes.lookup(key) ?? continue
+        for i in 0..list.len() { if list[i].id == id { let _ = list.try_remove(i); break } }
+        a.notes.insert(key.clone(), list)
+    }
+}
+
+/// The item a change is about.
+priv fn touched(c: brain.Change) -> str {
+    match c {
+        .ItemUpsert(x) => x.id.clone(), .ItemDone(x) => x.id.clone(), .ItemToday(x) => x.id.clone(), .ItemArchived(x) => x.id.clone()
+        .TagLink(x) => x.id.clone(), _ => ""
+    }
+}
+
+priv fn App.entities(a: App, only: Option<brain.TagKind>) -> Vec<brain.Entity> {
+    let out: Vec<brain.Entity> = []
+    for e in a.state.entities.values_view() { if only is .Some(k) && k != e.kind { continue }; out.push(e.clone()) }
+    // A tag that was only ever typed has no record, but it can be found and suggested all the same.
+    for key in a.notes.keys_view() {
+        if a.state.entities.contains(key) || (a.notes.get_view(key) is .Some(l) && l.is_empty()) { continue }
+        let e = a.entity(key)
+        if only is .Some(k) && k != e.kind { continue }
+        out.push(e)
+    }
+    out.sort_by { x, y => if x.kind != y.kind { if x.kind == brain.TagKind.Person { .Less } else { .Greater } } else { brain.fold(x.name).cmp(brain.fold(y.name)) } }
+    out
+}
+
+/// Every word typed must match. Without any words, everyone.
+priv fn App.look_up(a: App, q: str, only: Option<brain.TagKind>) -> Vec<brain.Hit> {
+    brain.find_entities(q, a.entities(only), a.notes)
+}
+
+pub fn tag_of(e: brain.Entity) -> brain.Tag { brain.Tag { kind: e.kind, slug: e.slug.clone() } }
+
+/// A tag that was typed but has no project of its own.
+pub fn App.only_tag(a: App, e: brain.Entity) -> bool { e.kind == brain.TagKind.Project && !a.state.entities.contains(brain.entity_key(tag_of(e))) }
+
+/// How many notes carry a tag.
+pub fn App.used(a: App, key: str) -> str {
+    let n = if a.notes.get_view(key) is .Some(l) { l.len() } else { 0 }
+    if n >= NOTES_MAX { "$NOTES_MAX or more notes" } else if n == 1 { "1 note" } else { "$n notes" }
+}
+
+/// Whether the open page is a person, project or tag, and not a note or meeting.
+pub fn App.has_record(a: App) -> bool { a.person.starts_with("person/") || a.person.starts_with("project/") }
+
+/// Everything in the list of Find, top to bottom.
+pub fn App.finds(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in a.hits { out.push(brain.entity_key(tag_of(h.entity))) }
+    for x in a.hit_notes { out.push("note/${x.id}") }
+    for x in a.hit_done { out.push("note/${x.id}") }
+    for m in a.hit_meetings { out.push("meeting/${m.id}") }
+    out
+}
+
+priv fn App.refresh_people(mut a: App) {
+    a.hits = []
+    a.hit_notes = []
+    a.hit_notes_all = 0
+    a.hit_done = []
+    a.hit_done_all = 0
+    a.hit_meetings = []
+    a.about = []
+    if a.tab != Tab.Find { return }
+    let all = a.look_up(a.filter, .None)
+    // People, projects, then tags, so the list and the arrow keys agree.
+    for part in 0u64..3 {
+        for h in all {
+            let own: u64 = if h.entity.kind == brain.TagKind.Person { 0 } else if a.only_tag(h.entity) { 2 } else { 1 }
+            if own == part { a.hits.push(h.clone()) }
+        }
+    }
+    a.search_notes()
+    if a.person.starts_with("note/") {
+        let gone = if a.item(a.person[5..a.person.len()]) is .Some(x) { x.status == brain.Status.Archived } else { true }
+        if gone { a.person = "" }
+    }
+    if a.person.is_empty() { for key in a.finds() { a.person = key.clone(); break } }
+    let at = a.person.find("/") ?? return
+    let own = a.person[at + 1..a.person.len()].clone()
+    if a.person.starts_with("note/") { if a.item(own) is .Some(x) { a.about.push(x) }; return }
+    let in_meeting = a.person.starts_with("meeting/")
+    let list: Vec<(i64, u64)> = []
+    let items = a.state.items.values_view()
+    for i in 0..items.len {
+        if items[i].status == brain.Status.Archived { continue }
+        if in_meeting { if items[i].meeting_id is .Some(m) && m == own { list.push((items[i].created_at, i)) }; continue }
+        for t in items[i].tags { if t.slug == own && brain.entity_key(t) == a.person { list.push((items[i].created_at, i)); break } }
+    }
+    a.about = a.newest(move list, NOTES_MAX)
+}
+
+/// Keeps the newest few of many, without sorting them all.
+struct Top { most: u64, all: u64 = 0, best: Vec<(i64, u64)> = [], oldest: i64 = -1 }
+
+priv fn Top.add(mut t: Top, at: i64, i: u64) {
+    t.all += 1
+    if at < t.oldest { return }
+    t.best.push((at, i))
+    if t.best.len() < t.most * 4 { return }
+    t.trim()
+    t.oldest = t.best[t.most - 1].0
+}
+
+priv fn Top.trim(mut t: Top) {
+    t.best.sort_by { x, y => if x.0 != y.0 { y.0.cmp(x.0) } else { y.1.cmp(x.1) } }
+    t.best.truncate(t.most)
+}
+
+priv fn App.found(a: App, t: Top) -> Vec<brain.Item> {
+    let top = t.clone()
+    top.trim()
+    let ids = a.lines.keys_view()
+    let out: Vec<brain.Item> = []
+    for b in top.best { if a.state.items.lookup(ids[b.1]) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// Notes, actions and meetings with every word typed, newest first. It runs on every letter, so only the newest are sorted.
+priv fn App.search_notes(mut a: App) {
+    let ws: Vec<str> = []
+    for w in brain.words(a.filter) { ws.push(" $w") }
+    if ws.is_empty() {
+        for i in 0..std.num.min(5, a.work.len()) { a.hit_done.push(a.work[i].clone()) }
+        a.hit_done_all = a.work_all
+        return
+    }
+    let most = a.shown / 2
+    let open = Top { most }
+    let done = Top { most }
+    let all = a.lines.values_view()
+    for i in 0..all.len {
+        let hit = true
+        for w in ws { if !all[i].1.contains(w) { hit = false; break } }
+        if !hit { continue }
+        if all[i].2 { done.add(all[i].0, i) } else { open.add(all[i].0, i) }
+    }
+    a.hit_notes_all = open.all
+    a.hit_done_all = done.all
+    a.hit_notes = a.found(open)
+    a.hit_done = a.found(done)
+    let meetings: Vec<brain.Meeting> = []
+    for m in a.all_meetings() {
+        let line = brain.note_of(m.id, "${m.title} ${std.text.join(m.people, " ")}").plain
+        if ws.all(|w| line.contains(w)) { meetings.push(m.clone()) }
+    }
+    meetings.sort_by { x, y => if x.start_at != y.start_at { y.start_at.cmp(x.start_at) } else { x.id.cmp(y.id) } }
+    meetings.truncate(most)
+    a.hit_meetings = meetings
+}
+
+/// The record for a tag. One that was only ever typed has no details yet.
+pub fn App.entity(a: App, key: str) -> brain.Entity {
+    if a.state.entities.lookup(key) is .Some(e) { return e }
+    let at = key.find("/") ?? return brain.Entity { slug: "", kind: .Person, name: "" }
+    let slug = key[at + 1..key.len()].clone()
+    brain.Entity { kind: if key.starts_with("project/") { .Project } else { .Person }, name: slug.replace("-", " "), slug }
+}
+
+// ---- keyboard rows ----
+
+pub fn App.rows(a: App, side: Side) -> Vec<str> {
+    let out: Vec<str> = []
+    match side {
+        .Know => { if a.tab == Tab.Stream && a.review.is_empty() { for x in a.facts { out.push(x.id.clone()) } } },
+        .Owe => { if a.tab == Tab.Stream { for x in if a.review.is_empty() { a.owed.clone() } else { a.review.clone() } { out.push(x.id.clone()) } } },
+        .Today => {
+            let (loose, timed, _) = a.today_parts()
+            for x in loose { out.push(x.id.clone()) }
+            for x in timed { out.push(x.id.clone()) }
+        },
+        .Page => {
+            if a.tab == Tab.Find && !a.has_record() { for x in a.about { out.push(x.id.clone()) } }
+            else if a.tab == Tab.Find && !a.person.is_empty() {
+                out.push("f:name"); out.push("f:role")
+                for i in 0..a.entity(a.person).details.len() { out.push("f:$i") }
+                out.push("f:+")
+                for x in a.about { out.push(x.id.clone()) }
+                out.push("f:note")
+            }
+        },
+        .Work => { if a.tab == Tab.Work { for x in a.work { out.push(x.id.clone()) } } },
+        .Panel => {
+            for x in a.just_saved() { out.push(x.id.clone()) }
+            for x in a.prep { out.push(x.id.clone()) }
+        },
+    }
+    out
+}
+
+/// Today in the order it is drawn: no time, then by time. What is done stays in its place, and is also counted in the third list.
+pub fn App.today_parts(a: App) -> (Vec<brain.Item>, Vec<brain.Item>, Vec<brain.Item>) {
+    let loose: Vec<brain.Item> = []
+    let timed: Vec<brain.Item> = []
+    let done: Vec<brain.Item> = []
+    let day = a.day()
+    for x in a.today {
+        if x.status == brain.Status.Done { done.push(x.clone()) }
+        if x.due_at is .Some(at) && x.due_has_time && a.zone.day(at) == day { timed.push(x.clone()) }
+        else { loose.push(x.clone()) }
+    }
+    loose.sort_by { x, y => if x.sort_key != y.sort_key { x.sort_key.cmp(y.sort_key) } else { x.id.cmp(y.id) } }
+    timed.sort_by { x, y => (x.due_at ?? 0).cmp(y.due_at ?? 0) }
+    (loose, timed, done)
+}
+
+priv fn index_in(list: Vec<str>, id: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i] == id { return .Some(i) } }
+    .None
+}
+
+/// When the picked row goes away, the one that took its place is next.
+priv fn App.hold_pick(mut a: App) {
+    let .Some(p) = a.pick.clone() else { return }
+    let list = a.rows(p.side)
+    if index_in(list, p.id) is .Some(i) { a.pick_at = i; return }
+    if list.is_empty() { a.pick = .None; return }
+    let i = std.num.min(a.pick_at, list.len() - 1)
+    a.pick = .Some(Pick { side: p.side, id: list[i].clone() })
+    a.pick_at = i
+}
+
+pub fn App.pick_row(mut a: App, side: Side, i: u64) -> bool {
+    let list = a.rows(side)
+    if list.is_empty() { return false }
+    let at = std.num.min(i, list.len() - 1)
+    a.pick = .Some(Pick { side, id: list[at].clone() })
+    a.pick_at = at
+    a.reveal += 1
+    if side == Side.Panel { a.panel_box = 0 } else { a.main_box = 0 }
+    a.turn += 1
+    true
+}
+
+priv fn App.sides(a: App) -> Vec<Side> { if a.tab == Tab.Find { [.Page, .Today] } else if a.tab == Tab.Work { [.Work, .Today] } else { [.Know, .Owe, .Today] } }
+
+priv fn App.step(mut a: App, win: Win, down: bool) {
+    if a.pick.clone() is .Some(p) && (p.side == Side.Panel) == (win == Win.Panel) {
+        let at = index_in(a.rows(p.side), p.id) ?? 0
+        if down { let _ = a.pick_row(p.side, at + 1) }
+        // Up from the first row goes back to the field.
+        else if at > 0 { let _ = a.pick_row(p.side, at - 1) }
+        else { a.focus(win, if win == Win.Panel { PANEL_BOX } else if a.tab == Tab.Find && p.side == Side.Page { FILTER_BOX } else { MAIN_BOX }) }
+        return
+    }
+    if win == Win.Panel { let _ = a.pick_row(.Panel, 0); return }
+    for s in a.sides() { if a.pick_row(s, 0) { return } }
+}
+
+priv fn App.sideways(mut a: App, right: bool) {
+    let .Some(p) = a.pick.clone() else { return }
+    let sides = a.sides()
+    let at: u64 = 0
+    for i in 0..sides.len() { if sides[i] == p.side { at = i } }
+    let row = index_in(a.rows(p.side), p.id) ?? 0
+    loop {
+        if right { at += 1; if at >= sides.len() { return } } else { if at == 0 { return }; at -= 1 }
+        if a.pick_row(sides[at], row) { return }
+    }
+}
+
+/// Moves the keyboard to a box, or with 0 to the rows.
+pub fn App.focus(mut a: App, win: Win, id: u32) {
+    if win == Win.Panel { a.panel_box = id } else { a.main_box = id }
+    // The editor is drawn in the place of the picked row, so its own fields keep the row picked.
+    if a.edit is .Some(_) && (id == TEXT_BOX || id == DUE_BOX || id == FIND_BOX) { a.change_edit { mut e => e.at = id } }
+    else if id != 0 { a.pick = .None }
+    a.turn += 1
+}
+
+// ---- saving ----
+
+fn App.send(mut a: App, move changes: Vec<brain.Change>) -> u64 {
+    if changes.is_empty() { return 0 }
+    a.ticket += 1
+    a.jobs.push(.Save { ticket: a.ticket, changes, now: a.now })
+    a.ticket
+}
+
+pub fn App.say(mut a: App, text: str, move undo: Vec<brain.Change>) {
+    a.toast = .Some(Toast { text: text.clone(), undo, ends_ns: a.now_ns + 6_000_000_000 })
+}
+
+priv fn App.new_id(mut a: App) -> str {
+    let id = brain.ulid(a.now, a.luck.0, a.luck.1)
+    a.luck = (a.luck.0, a.luck.1.wrapping_add(1))
+    id
+}
+
+/// A tag typed as the start of one known name means that name.
+priv fn App.full_slug(a: App, t: brain.Tag) -> str {
+    if a.exact.contains(brain.entity_key(t)) || a.notes.contains(brain.entity_key(t)) { return t.slug.clone() }
+    if a.state.entities.contains(brain.entity_key(t)) { return t.slug.clone() }
+    let found = ""
+    for e in a.state.entities.values_view() {
+        if e.kind != t.kind || !e.slug.starts_with("${t.slug}-") { continue }
+        if !found.is_empty() { return t.slug.clone() }
+        found = e.slug.clone()
+    }
+    if found.is_empty() { t.slug.clone() } else { found }
+}
+
+pub fn App.parsed(a: App) -> brain.Parsed { a.read(a.draft, a.kind) }
+
+priv fn App.read(a: App, text: str, kind: Option<brain.Kind>) -> brain.Parsed {
+    let p = brain.parse(text, a.now, a.zone, kind)
+    for i in 0..p.tags.len() { p.tags[i].tag.slug = a.full_slug(p.tags[i].tag) }
+    p
+}
+
+/// The item a line becomes. A `~meeting` in it wins over the meeting that is on now.
+priv fn App.item_from(mut a: App, text: str, kind: Option<brain.Kind>, link: bool) -> brain.Item {
+    let p = a.read(text, kind)
+    let meeting: Option<str> = if link { if a.linked() is .Some(m) { .Some(m.id.clone()) } else { .None } } else { .None }
+    let named = p.clone()
+    let i: u64 = 0
+    while i < p.tags.len() {
+        if p.tags[i].tag.kind != brain.TagKind.Meeting { i += 1; continue }
+        if a.meeting_named(p.tags[i].tag.slug) is .Some(m) { meeting = .Some(m.id.clone()) }
+        let _ = p.tags.try_remove(i)
+    }
+    let id = a.new_id()
+    let x = a.state.capture(id, p, a.now, a.zone, meeting)
+    // The `~meeting` words themselves are left out of the text, because the row shows the meeting.
+    for t in named.tags {
+        if t.tag.kind == brain.TagKind.Meeting && a.meeting_named(t.tag.slug) is .Some(_) {
+            let left = brain.trimmed(x.clean_text.replace(named.raw[t.start..t.end], "").replace("  ", " "))
+            if !left.is_empty() { x.clean_text = left }
+        }
+    }
+    x
+}
+
+pub fn App.meeting_named(a: App, slug: str) -> Option<brain.Meeting> {
+    for m in a.meetings { if brain.slug_of(m.title) == slug { return .Some(m.clone()) } }
+    for m in a.meetings { if brain.slug_of(m.title).starts_with(slug) { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn App.capture(mut a: App, pin: bool) {
+    if brain.trimmed(a.draft).is_empty() { return }
+    if !a.ready { a.say("Still opening your notes. Press Enter again in a moment.", []); return }
+    if a.parsed().mode == brain.Mode.Ask { a.say("Asking is not built yet. Your question is still in the field.", []); return }
+    // The line under the field says why, and stays there until the line is changed.
+    if brain.held(a.draft, a.blocked) is .Some(_) { return }
+    let kind = if pin { Option<brain.Kind>.Some(.Action) } else { a.kind }
+    let x = a.item_from(a.draft, kind, true)
+    if pin { x.today_date = .Some(a.day()) }
+    let on_today = x.today_date is .Some(_)
+    let changes: Vec<brain.Change> = []
+    let unlinked = false
+    // A meeting from the calendar is only kept once a note belongs to it.
+    if x.meeting_id is .Some(id) && a.meeting(id) is .Some(m) && a.state.meetings.lookup(id) != .Some(m.clone()) {
+        // The name of a meeting comes from the calendar, so it gets the same check.
+        if a.state.held_in(.MeetingNotes(m.clone()), a.blocked) is .Some(_) { x.meeting_id = .None; unlinked = true } else { changes.push(.MeetingNotes(m)) }
+    }
+    changes.push(.ItemUpsert(x))
+    let ticket = a.send(changes)
+    a.waiting.push(Waiting { ticket, draft: a.draft.clone(), kind: a.kind, person: "" })
+    a.set_draft("", 0)
+    a.kind = .None
+    a.exact = Set.new()
+    a.say(if unlinked { "Saved without its meeting, because the name of the meeting is held" } else if on_today { "Saved and pinned to Today" } else { "Saved" }, [])
+}
+
+priv fn App.set_draft(mut a: App, text: str, caret: u64) {
+    a.draft = text.clone()
+    a.caret = caret
+    a.suggest()
+}
+
+// ---- suggestions ----
+
+/// Where the `@`, `#` or `~` word before the caret starts.
+priv fn App.sigil_at(a: App) -> Option<u64> {
+    let i = std.num.min(a.caret, a.draft.len())
+    let all = std.bytes.of_str(a.draft)
+    let end = i
+    while i > 0 {
+        let b = all[i - 1]
+        if b == 32 || b == 10 || b == 9 { return .None }
+        i -= 1
+        if b == 64 || b == 35 || b == 126 {
+            if i > 0 && all[i - 1] != 32 && all[i - 1] != 10 && all[i - 1] != 40 && all[i - 1] != 44 { return .None }
+            return if end - i <= 40 { .Some(i) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn App.suggest(mut a: App) {
+    a.offers = []
+    a.offer = 0
+    a.glow_ns = .None
+    let .Some(from) = a.sigil_at() else { a.offers_shut = false; return }
+    if a.offers_shut { return }
+    let to = std.num.min(a.caret, a.draft.len())
+    let sign = a.draft[from..from + 1].clone()
+    let typed = a.draft[from + 1..to].clone()
+    let q = typed.replace("-", " ")
+    if sign == "~" {
+        for m in a.meetings {
+            let ok = true
+            for w in brain.words(q) { let hit = false; for t in brain.words(m.title) { if t.starts_with(w) { hit = true } }; if !hit { ok = false } }
+            if ok { a.offers.push(Offer { kind: .Meeting, slug: brain.slug_of(m.title), name: m.title.clone(), why: a.clock(m.start_at) }) }
+        }
+    } else {
+        let here: Vec<str> = if a.linked() is .Some(m) { m.people.clone() } else { [] }
+        let kind: brain.TagKind = if sign == "@" { .Person } else { .Project }
+        let hits = a.look_up(q, .Some(kind))
+        // Names before notes that only mention the letters. Within each, people in this meeting come first.
+        for (name, first) in [(true, true), (true, false), (false, true), (false, false)] {
+            for h in hits {
+                if h.lines.is_empty() != name || here.contains(h.entity.slug) != first || a.offers.len() >= 5 { continue }
+                a.offers.push(Offer { kind, slug: h.entity.slug.clone(), name: h.entity.name.clone(), why: if h.lines.is_empty() { h.entity.role.clone() } else { reason(h.lines[0], q) } })
+            }
+        }
+    }
+    // The word itself can be the tag. It comes first when no name matches, so Enter never swaps it for something that only mentions it.
+    let own = brain.parse_tags(a.draft[from..to])
+    if sign != "~" && own.len() == 1 && own[0].end == to - from {
+        let named = false
+        for h in a.look_up(q, .Some(own[0].tag.kind)) { if h.lines.is_empty() || h.entity.slug == own[0].tag.slug { named = true } }
+        if !named {
+            let all: Vec<Offer> = [Offer { kind: own[0].tag.kind, slug: own[0].tag.slug.clone(), name: "$sign${own[0].tag.slug}", why: if sign == "@" { "New person" } else { "New tag" }, fresh: true }]
+            for o in a.offers { all.push(o.clone()) }
+            a.offers = all
+        }
+    } else if !typed.is_empty() && own.len() == 1 && !typed.ends_with("-") && !typed.ends_with("_") { a.offers = [] }
+    // A name typed in full is the one Enter adds, whatever else starts with it.
+    for i in 0..a.offers.len() { if a.offers[i].slug == typed { a.offer = i } }
+}
+
+/// `Project: Nexus`. A note with several lines shows the one that matched.
+pub fn reason(f: brain.Found, q: str) -> str {
+    let line = f.value.clone()
+    for l in f.value.split("\n") { if brain.marks(l, q).any(|m| m.on) { line = l.clone(); break } }
+    "${f.label}: $line"
+}
+
+priv fn App.accept(mut a: App, i: u64) {
+    let .Some(from) = a.sigil_at() else { return }
+    if i >= a.offers.len() { return }
+    if a.offers[i].fresh { let _ = a.exact.insert(brain.entity_key(brain.Tag { kind: a.offers[i].kind, slug: a.offers[i].slug.clone() })) }
+    let to = std.num.min(a.caret, a.draft.len())
+    let head = "${a.draft[0..from + 1]}${a.offers[i].slug} "
+    let rest = a.draft[to..a.draft.len()].clone()
+    a.set_draft("$head${if rest.starts_with(" ") { rest[1..rest.len()].clone() } else { rest }}", head.len())
+}
+
+/// With one suggestion the highlight has nowhere to go, so it glows to show that the key was heard.
+priv fn App.choose_offer(mut a: App, by: u64) {
+    if a.offers.len() == 1 { a.glow_ns = .Some(a.now_ns + 160_000_000) }
+    a.offer = (a.offer + by) % a.offers.len()
+}
+
+pub fn App.clock(a: App, at: i64) -> str { brain.clock_text(a.zone.local(at).time) }
+
+// ---- items ----
+
+pub fn App.item(a: App, id: str) -> Option<brain.Item> { a.state.items.lookup(id) }
+
+priv fn App.check(mut a: App, id: str) {
+    let .Some(x) = a.item(id) else { return }
+    if x.kind != brain.Kind.Action { return }
+    let done = x.status != brain.Status.Done
+    let _ = a.send([.ItemDone(brain.SetDone { id: id.clone(), done, at: a.now })])
+    a.say(if done { "Done" } else { "Open again" }, [.ItemDone(brain.SetDone { id: id.clone(), done: !done, at: x.done_at ?? a.now })])
+}
+
+priv fn App.pin(mut a: App, id: str) {
+    let .Some(x) = a.item(id) else { return }
+    if x.kind != brain.Kind.Action || x.status != brain.Status.Open { return }
+    let day = a.day()
+    let on = x.today_date == .Some(day.clone())
+    let _ = a.send([.ItemToday(brain.SetToday { id: id.clone(), day: if on { .None } else { .Some(day) } })])
+    a.say(if on { "Removed from Today" } else { "Pinned to Today" }, [.ItemToday(brain.SetToday { id: id.clone(), day: x.today_date })])
+}
+
+/// A fact becomes an action, or the other way. A fact has nothing to finish, so it loses its due time and leaves Today.
+priv fn App.switch_kind(mut a: App, id: str) {
+    let .Some(x) = a.item(id) else { return }
+    if x.status == brain.Status.Archived { return }
+    let was = x.clone()
+    let undo: Vec<brain.Change> = [.ItemUpsert(was.clone())]
+    let changes: Vec<brain.Change> = []
+    x.kind = if x.kind == brain.Kind.Action { .Fact } else { .Action }
+    if x.kind != brain.Kind.Action {
+        x.due_at = .None
+        x.due_has_time = false
+        if was.status == brain.Status.Done {
+            changes.push(.ItemDone(brain.SetDone { id: id.clone(), done: false, at: a.now }))
+            undo.push(.ItemDone(brain.SetDone { id: id.clone(), done: true, at: was.done_at ?? a.now }))
+        }
+        if was.today_date is .Some(_) {
+            changes.push(.ItemToday(brain.SetToday { id: id.clone() }))
+            undo.push(.ItemToday(brain.SetToday { id: id.clone(), day: was.today_date.clone() }))
+        }
+    }
+    changes.push(.ItemUpsert(x.clone()))
+    let _ = a.send(changes)
+    a.say(if x.kind == brain.Kind.Action { "Moved to What I owe" } else { "Moved to What I know" }, undo)
+}
+
+// ---- reminders ----
+
+/// The next meetings that have not started.
+priv fn App.upcoming(a: App, most: u64) -> Vec<brain.Meeting> {
+    let out: Vec<brain.Meeting> = []
+    for m in a.known() { if m.start_at > a.now { out.push(m.clone()) } }
+    out.sort_by { x, y => if x.start_at != y.start_at { x.start_at.cmp(y.start_at) } else { x.id.cmp(y.id) } }
+    out.truncate(most)
+    out
+}
+
+priv fn App.remind(mut a: App, id: str, at: Option<i64>) {
+    let .Some(x) = a.item(id) else { return }
+    if x.remind_at == at { return }
+    let undo: Vec<brain.Change> = [.ItemUpsert(x.clone())]
+    x.remind_at = at
+    let _ = a.send([.ItemUpsert(x)])
+    a.say(if at is .Some(t) { "Reminder set for ${brain.due_text(t, true, a.zone.day(a.now), a.zone)}" } else { "Reminder removed" }, undo)
+}
+
+priv fn App.remind_menu(mut a: App, move m: Menu) {
+    let .Some(x) = a.item(m.pick.id) else { return }
+    if x.status != brain.Status.Open { return }
+    let choices: Vec<Do> = [.In(10), .In(60)]
+    let soon = a.upcoming(2)
+    for i in 0..soon.len() { choices.push(.Soon(i)) }
+    choices.push(.Tomorrow)
+    choices.push(.Custom)
+    if x.remind_at is .Some(_) { choices.push(.NoReminder) }
+    a.pick = .Some(m.pick.clone())
+    a.menu = .Some(Menu { choices, soon, at: 0, ..m })
+}
+
+/// Shows every reminder whose time has come, also those from while the app was closed. Each one shows once.
+priv fn App.ring(mut a: App) {
+    let .Some(next) = a.next_ring else { return }
+    if next > a.now || !a.ready { return }
+    let changes: Vec<brain.Change> = []
+    for x in a.state.items.values_view() {
+        let at = x.remind_at ?? continue
+        if at > a.now || x.status != brain.Status.Open || a.rung.contains("${x.id} $at") { continue }
+        let _ = a.rung.insert("${x.id} $at")
+        if index_in(a.rings, x.id) is .None { a.rings.push(x.id.clone()) }
+        a.effects.push(.Ring { id: x.id.clone(), text: x.clean_text.clone() })
+        let y = x.clone()
+        y.remind_at = .None
+        changes.push(.ItemUpsert(y))
+    }
+    a.next_ring = .None
+    a.ring_ns = .None
+    let _ = a.send(changes)
+}
+
+/// Reminders on screen that still mean something.
+pub fn App.ringing(a: App) -> Vec<brain.Item> {
+    let out: Vec<brain.Item> = []
+    for id in a.rings { if a.item(id) is .Some(x) && x.status == brain.Status.Open { out.push(x) } }
+    out
+}
+
+priv fn App.ring_off(mut a: App, id: str) { if index_in(a.rings, id) is .Some(i) { let _ = a.rings.try_remove(i) } }
+
+/// Archive only. Nothing is ever deleted from the vault.
+priv fn App.archive(mut a: App, id: str) {
+    let _ = a.send([.ItemArchived(brain.SetArchived { id: id.clone(), archived: true })])
+    a.say("Deleted", [.ItemArchived(brain.SetArchived { id: id.clone(), archived: false })])
+}
+
+priv fn App.set_time(mut a: App, id: str, at: i64) {
+    let .Some(x) = a.item(id) else { return }
+    if x.kind != brain.Kind.Action || (x.due_at == .Some(at) && x.due_has_time) { return }
+    let undo: Vec<brain.Change> = [.ItemUpsert(x.clone())]
+    x.due_at = .Some(at)
+    x.due_has_time = true
+    let day = a.day()
+    let changes: Vec<brain.Change> = [.ItemUpsert(x.clone())]
+    if x.today_date != .Some(day.clone()) { changes.push(.ItemToday(brain.SetToday { id: id.clone(), day: .Some(day) })) }
+    let _ = a.send(changes)
+    a.say("Due ${a.clock(at)}", undo)
+}
+
+priv fn App.hour(a: App, hour: u64) -> i64 {
+    let date = std.time.parse_date(a.day()) ?? return a.now
+    a.zone.ms(brain.at_time(date, std.num.min(hour, 23), 0))
+}
+
+priv fn App.nudge(mut a: App, id: str, later: bool) {
+    let .Some(x) = a.item(id) else { return }
+    let was: Option<i64> = if x.due_has_time && x.due_at is .Some(at) && a.zone.day(at) == a.day() { .Some(at) } else { .None }
+    a.set_time(id, brain.nudge(was, later, a.now, a.zone))
+}
+
+priv fn App.copy_row(mut a: App, p: Pick) {
+    let c = if p.id.starts_with("f:") {
+        let e = a.entity(a.person)
+        if p.id == "f:name" || p.id == "f:note" || p.id == "f:+" { brain.copy_entity(e, a.about) }
+        else if p.id == "f:role" { brain.copy_text(e.role) }
+        else { let i = std.num.parse_u64(p.id[2..p.id.len()]) ?? 0; if i < e.details.len() { brain.copy_text("${e.details[i].label}: ${e.details[i].value}") } else { return } }
+    } else if a.item(p.id) is .Some(x) { brain.copy_text(x.clean_text) } else { return }
+    a.effects.push(.Copy(c))
+    a.say("Copied", [])
+}
+
+// ---- editing ----
+
+priv fn App.open_edit(mut a: App, p: Pick) {
+    let e = Edit { target: .Item(p.id.clone()), side: p.side, text: "", caret: 0 }
+    let who = a.person.clone()
+    if a.item(p.id) is .Some(x) {
+        if x.status == brain.Status.Archived { return }
+        e.text = x.clean_text.clone()
+        e.kind = x.kind
+        e.tags = x.tags.clone()
+        if x.due_at is .Some(at) { e.due = brain.due_text(at, x.due_has_time, a.day(), a.zone); if e.due.is_empty() { e.due = "Today" } }
+        e.due_was = e.due.clone()
+    } else if p.id == "f:name" { e.target = .Name(who.clone()); e.text = a.entity(who).name }
+    else if p.id == "f:role" { e.target = .Role(who.clone()); e.text = a.entity(who).role }
+    else if p.id == "f:note" { e.target = .Note(who) }
+    else if p.id == "f:person" { e.target = .NewEntity(.Person); e.text = brain.trimmed(a.filter) }
+    else if p.id == "f:project" { e.target = .NewEntity(.Project); e.text = brain.trimmed(a.filter) }
+    else if p.id.starts_with("f:") {
+        let details = a.entity(who).details
+        let i = std.num.parse_u64(p.id[2..p.id.len()]) ?? details.len()
+        e.target = .Detail(who, i)
+        if i < details.len() { e.text = "${details[i].label}: ${details[i].value}" }
+    } else { return }
+    e.caret = e.text.len()
+    a.edit = .Some(e)
+    a.menu = .None
+    a.pick = .Some(p.clone())
+    a.reveal += 1
+    if p.side == Side.Panel { a.panel_box = TEXT_BOX } else { a.main_box = TEXT_BOX }
+    a.turn += 1
+}
+
+/// Opens a field for a reminder time, in the place of the row.
+priv fn App.custom_reminder(mut a: App, p: Pick) {
+    a.edit = .Some(Edit { target: .Remind(p.id.clone()), side: p.side, text: "", caret: 0 })
+    a.pick = .Some(p.clone())
+    a.reveal += 1
+    if p.side == Side.Panel { a.panel_box = TEXT_BOX } else { a.main_box = TEXT_BOX }
+    a.turn += 1
+}
+
+/// Going elsewhere saves the open editor. A new person or project is only added on purpose, with Enter or Save.
+pub fn App.leave(mut a: App) -> bool {
+    if a.edit is .Some(e) && e.target is .NewEntity(_) { a.close_edit(); return true }
+    a.commit()
+}
+
+priv fn App.change_edit(mut a: App, f: |mut Edit| -> ()) {
+    let .Some(e) = a.edit.clone() else { return }
+    f(mut e)
+    a.edit = .Some(e)
+}
+
+/// Closes the editor and puts the keyboard back on its row.
+priv fn App.close_edit(mut a: App) {
+    let .Some(e) = a.edit.clone() else { return }
+    a.edit = .None
+    if e.side == Side.Panel { a.panel_box = 0 } else { a.main_box = 0 }
+    if e.target is .NewEntity(_) { a.pick = .None; a.main_box = FILTER_BOX }
+    a.turn += 1
+    a.hold_pick()
+}
+
+/// Saves the open editor. False if something in it cannot be read, and then it stays open.
+pub fn App.commit(mut a: App) -> bool {
+    let .Some(e) = a.edit.clone() else { return true }
+    let text = brain.trimmed(e.text)
+    let changes: Vec<brain.Change> = []
+    match e.target {
+        .Item(id) => {
+            let .Some(x) = a.item(id) else { a.close_edit(); return true }
+            let was = x.clone()
+            if !text.is_empty() { x.clean_text = text }
+            x.tags = e.tags.clone()
+            let to_today = false
+            if e.kind != brain.Kind.Action { x.due_at = .None; x.due_has_time = false }
+            else if brain.trimmed(e.due) != e.due_was {
+                if brain.trimmed(e.due).is_empty() { x.due_at = .None; x.due_has_time = false }
+                else if brain.read_when(e.due, a.now, a.day(), a.zone) is .Some(w) {
+                    x.due_at = .Some(w.at)
+                    x.due_has_time = w.has_time
+                    to_today = a.zone.day(w.at) == a.day()
+                } else {
+                    e.problem = "Try 3pm, tomorrow, or Jan 4, 3:00 PM"
+                    e.at = DUE_BOX
+                    a.edit = .Some(e.clone())
+                    a.focus(if e.side == Side.Panel { .Panel } else { .Main }, DUE_BOX)
+                    return false
+                }
+            }
+            if x != was { changes.push(.ItemUpsert(x.clone())) }
+            let day = a.day()
+            if e.kind != brain.Kind.Action {
+                // A fact has nothing to finish, so it leaves Today.
+                if was.status == brain.Status.Done { changes.push(.ItemDone(brain.SetDone { id: id.clone(), done: false, at: a.now })) }
+                if was.today_date is .Some(_) { changes.push(.ItemToday(brain.SetToday { id: id.clone() })) }
+            } else if to_today && was.today_date != .Some(day.clone()) { changes.push(.ItemToday(brain.SetToday { id: id.clone(), day: .Some(day) })) }
+        },
+        .Name(key) => { let n = a.entity(key); if !text.is_empty() && n.name != text { n.name = text.replace("\n", " "); changes.push(.EntityUpsert(n)) } },
+        .Role(key) => { let n = a.entity(key); if n.role != text { n.role = text.replace("\n", " "); changes.push(.EntityUpsert(n)) } },
+        .Detail(key, i) => {
+            let n = a.entity(key)
+            let was = n.clone()
+            if text.is_empty() { let _ = n.details.try_remove(i) }
+            else if i < n.details.len() { n.details[i] = detail_of(text) }
+            else { n.details.push(detail_of(text)) }
+            if n != was { changes.push(.EntityUpsert(n)) }
+        },
+        .Note(key) => {
+            if !text.is_empty() {
+                let x = a.item_from(text, .None, false)
+                let n = a.entity(key)
+                if !x.tags.contains(tag_of(n)) { x.tags.push(tag_of(n)) }
+                changes.push(.ItemUpsert(x))
+            }
+        },
+        .Remind(id) => {
+            if text.is_empty() { a.close_edit(); return true }
+            let at = brain.read_reminder(text, a.now, a.zone.day(a.now), a.zone)
+            if at is .Some(t) && t > a.now { a.close_edit(); a.remind(id, at); return true }
+            e.problem = if at is .Some(_) { "That time has passed" } else { "Try 3pm, in 2 hours, tomorrow 10am, or Jan 4" }
+            e.at = TEXT_BOX
+            a.edit = .Some(e.clone())
+            a.focus(if e.side == Side.Panel { .Panel } else { .Main }, TEXT_BOX)
+            return false
+        },
+        .NewEntity(kind) => {
+            if brain.held(text, a.blocked) is .Some(h) {
+                e.problem = held_words(h)
+                a.edit = .Some(e.clone())
+                a.focus(if e.side == Side.Panel { .Panel } else { .Main }, TEXT_BOX)
+                return false
+            }
+            let slug = brain.slug_of(text)
+            if !slug.is_empty() {
+                let key = brain.entity_key(brain.Tag { kind, slug: slug.clone() })
+                if !a.state.entities.contains(key) { changes.push(.EntityUpsert(brain.Entity { slug, kind, name: text.replace("\n", " ") })) }
+                a.close_edit()
+                a.visit(.Find, key, "")
+                a.reveal += 1
+            }
+        },
+    }
+    for c in changes {
+        if a.state.held_in(c, a.blocked) is .Some(h) {
+            e.problem = held_words(h)
+            a.edit = .Some(e.clone())
+            a.focus(if e.side == Side.Panel { .Panel } else { .Main }, TEXT_BOX)
+            return false
+        }
+    }
+    let ticket = a.send(changes)
+    if ticket > 0 { a.say("Saved", []) }
+    a.close_edit()
+    true
+}
+
+/// `Project: Nexus`, or a link or a plain line with a label of its own.
+priv fn detail_of(text: str) -> brain.Detail {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") { return brain.Detail { label: "Link", value: text.clone() } }
+    let at = text.find(":") ?? 0
+    if at > 0 && at < 30 && at + 1 < text.len() {
+        return brain.Detail { label: brain.trimmed(text[0..at]), value: brain.trimmed(text[at + 1..text.len()]) }
+    }
+    brain.Detail { label: "Note", value: text.clone() }
+}
+
+priv fn App.find_tags(mut a: App) {
+    let .Some(e) = a.edit.clone() else { return }
+    let q = e.find.replace("@", "").replace("#", "")
+    e.found = []
+    if !brain.words(q).is_empty() {
+        for h in a.look_up(q, .None) { if e.found.len() < 4 && !e.tags.contains(tag_of(h.entity)) { e.found.push(h.clone()) } }
+    }
+    a.edit = .Some(e)
+}
+
+priv fn App.add_tag(mut a: App, i: u64) {
+    let .Some(e) = a.edit.clone() else { return }
+    if i >= e.found.len() { return }
+    e.tags.push(tag_of(e.found[i].entity))
+    e.find = ""
+    e.found = []
+    a.edit = .Some(e)
+}
+
+// ---- places ----
+
+pub fn App.place(a: App) -> Place { Place { tab: a.tab, person: a.person.clone(), filter: a.filter.clone(), scroll: a.scroll } }
+
+priv fn App.visit(mut a: App, tab: Tab, person: str, filter: str) {
+    let was = a.place()
+    let next = Place { tab, person: person.clone(), filter: filter.clone(), scroll: (if tab == was.tab { was.scroll.0 } else { 0.0 }, 0.0) }
+    if next.tab == was.tab && next.person == was.person { return }
+    a.back.push(was)
+    if a.back.len() > PLACES { let _ = a.back.try_remove(0) }
+    a.ahead = []
+    a.show(next)
+}
+
+priv fn App.show(mut a: App, p: Place) {
+    a.tab = p.tab
+    // Only tabs that draw their two lists can be scrolled.
+    a.scroll_to = if p.tab == Tab.Find || p.tab == Tab.Work || (p.tab == Tab.Stream && a.review.is_empty()) { .Some(p.scroll) } else { .None }
+    a.filter = p.filter.clone()
+    a.scroll = p.scroll
+    a.person = p.person.clone()
+    if a.pick is .Some(x) && x.side != Side.Panel { a.pick = .None }
+    a.refresh_people()
+}
+
+priv fn App.travel(mut a: App, forward: bool) {
+    let p = if forward { a.ahead.pop() ?? return } else { a.back.pop() ?? return }
+    let here = a.place()
+    if forward { a.back.push(here) } else { a.ahead.push(here) }
+    a.show(p)
+}
+
+priv fn App.open_tab(mut a: App, tab: Tab) {
+    let person = a.person.clone()
+    let filter = a.filter.clone()
+    a.visit(tab, person, filter)
+    if tab == Tab.Find { a.focus(.Main, FILTER_BOX) }
+    else if a.main_box == FILTER_BOX { a.focus(.Main, 0) }
+}
+
+/// Opens something in Find. The words typed there stay only if they also find it.
+priv fn App.open_find(mut a: App, key: str) {
+    let keep = a.tab == Tab.Find && index_in(a.finds(), key) is .Some(_)
+    let filter = if keep { a.filter.clone() } else { "" }
+    a.visit(.Find, key, filter)
+    a.reveal += 1
+}
+
+fn App.next_person(mut a: App, down: bool) {
+    let list = a.finds()
+    if list.is_empty() { return }
+    let i = if index_in(list, a.person) is .Some(x) { if down { std.num.min(x + 1, list.len() - 1) } else if x > 0 { x - 1 } else { 0 } } else { 0 }
+    a.person = list[i].clone()
+    a.reveal += 1
+    a.refresh_people()
+}
+
+// ---- the morning review ----
+
+priv fn App.end_review(mut a: App) {
+    let day = a.day()
+    a.reviewed = day.clone()
+    a.kept = Set.new()
+    a.jobs.push(.Reviewed { day })
+    a.refresh()
+}
+
+priv fn App.keep(mut a: App, id: str) {
+    let _ = a.kept.insert(id.clone())
+    if a.review.len() <= 1 { a.end_review() } else { a.refresh() }
+}
+
+// ---- messages ----
+
+/// Leaving an editor saves it. These do not leave it.
+priv fn stays(m: Msg) -> bool {
+    match m {
+        .Heard { .. } | .Press { .. } | .Told(_) | .Tick | .Window { .. } | .RingTime | .NoDue | .Untag(_) | .Tag(_) | .Save | .Cancel | .Delete | .Hold => true
+        .Type(_) | .ToastOver | .Panel | .GlowOver | .Beat | .HideNotice(_) | .Close(_) | .RingOff(_) | .FixKeys | .Link(_) => true
+        _ => false
+    }
+}
+
+pub fn App.act(mut a: App, move m: Msg) {
+    if a.edit is .Some(_) && !stays(m) && !a.leave() { return }
+    match move m {
+        .Blank => { a.menu = .None; if a.main_box != 0 { a.main_box = 0; a.turn += 1 } },
+        .Hold | .DragOff => { a.drag = .None; a.carry = .None },
+        .Carry(c) => a.carry = .Some(c),
+        .Switch(id) => { a.carry = .None; a.switch_kind(id) },
+        .RemindMenu(p) => a.remind_menu(Menu { pick: p, choices: [], x: -1.0, y: -1.0 }),
+        .RingTime => a.ring(),
+        .RingOff(id) => a.ring_off(id),
+        .RingLater(id) => { a.ring_off(id); a.remind(id, .Some(a.now + 10 * 60_000)) },
+        .RingDone(id) => { a.ring_off(id); a.check(id) },
+        .Press { win, key } => a.press(win, key),
+        .Heard { win, at, all } => a.heard(win, at, all),
+        .Told(d) => a.told(move d),
+        .Tick => a.tick(),
+        .Window { win, focused } => {
+            // This also comes for a new size, so only a real change counts.
+            let was = if win == Win.Panel { a.panel_on } else { a.main_on }
+            if win == Win.Panel { a.panel_on = focused } else { a.main_on = focused }
+            if focused && !was && a.ready { a.jobs.push(.Look { now: a.now }); a.look_outside() }
+            if was && !focused && win == Win.Panel && a.panel { a.close_panel() }
+            // Blood gives a window that appears to its own view, so the field asks again.
+            if focused && !was && win == Win.Panel && a.panel && a.edit is .None { a.focus(.Panel, PANEL_BOX) }
+        },
+        .Close(win) => { if win == Win.Main { a.main_shut = true } else { a.panel_shut = true } },
+        .Panel => { if a.panel && a.panel_on { a.close_panel() } else { a.panel = true; a.panel_box = PANEL_BOX; a.turn += 1; a.effects.push(.Show(.Panel)) } },
+        .ShowMain => { a.close_panel(); a.main = true; a.effects.push(.Show(.Main)) },
+        .Go(t) => a.open_tab(t),
+        .Back => a.travel(false),
+        .Forward => a.travel(true),
+        .Person(key) => { if a.panel { a.effects.push(.Show(.Main)) }; a.close_panel(); a.main = true; if key.starts_with("note/") { a.ring_off(key[5..key.len()]) }; a.open_find(key) },
+        .Type(id) => a.focus(if id == PANEL_BOX || a.in_panel() { .Panel } else { .Main }, id),
+        .Kind => a.flip_kind(),
+        .Unlink => a.unlinked = if a.linked() is .Some(l) { l.id.clone() } else { "" },
+        .Offer(i) => a.accept(i),
+        .More => { a.shown += PAGE; a.refresh() },
+        .Select(p) => { a.menu = .None; if index_in(a.rows(p.side), p.id) is .Some(i) { let _ = a.pick_row(p.side, i) } },
+        .Check(id) => a.check(id),
+        .Pin(id) => a.pin(id),
+        .Edit(p) => { a.menu = .None; a.open_edit(p) },
+        .Menu { pick, x, y } => a.open_menu(pick, x, y),
+        .Do(d) => a.choose(d),
+        .MenuOff => a.menu = .None,
+        .NoDue => { a.change_edit { mut e => e.due = ""; e.problem = "" } },
+        .Untag(i) => { a.change_edit { mut e => let _ = e.tags.try_remove(i) } },
+        .Tag(i) => a.add_tag(i),
+        .Save => { let _ = a.commit() },
+        .Cancel => a.close_edit(),
+        .Delete => {
+            if a.edit.clone() is .Some(e) {
+                a.close_edit()
+                if e.target is .Item(id) { a.archive(id) }
+                if e.target is .Detail(key, i) { let n = a.entity(key); if n.details.try_remove(i) is .Some(_) { let _ = a.send([.EntityUpsert(n)]); a.say("Deleted", [.EntityUpsert(a.entity(key))]) } }
+            }
+        },
+        .Drag { id, hour } => a.drag = .Some((id, hour)),
+        .Drop { id, hour } => { a.drag = .None; a.set_time(id, a.hour(hour)) },
+        .Keep(id) => a.keep(id),
+        .NotToday(id) => { let _ = a.kept.insert(id.clone()); a.pin(id); if a.review.len() <= 1 { a.end_review() } else { a.refresh() } },
+        .KeepAll => a.end_review(),
+        .Undo => { if a.toast.clone() is .Some(t) { a.toast = .None; let _ = a.send(t.undo.clone()) } },
+        .ToastOver => a.toast = .None,
+        .GlowOver => a.glow_ns = .None,
+        .Beat => {},
+        .Test(c) => a.test(c, false),
+        .TestAll => { for c in CARDS { a.test(c, false) } },
+        .Change(c) => a.changing = if a.changing == .Some(c) { .None } else { .Some(c) },
+        .Use(u) => a.choose_use(u),
+        .PickFile => a.effects.push(.PickFile),
+        .File(path) => { a.links.calendar = .File; a.links.file = path; a.changing = .None; a.cal = []; a.start_over(.Calendar); a.refresh() },
+        .CopyDetails(c) => { a.effects.push(.Copy(brain.copy_text(a.details(c)))); a.say("Copied", []) },
+        .Reveal(name) => a.effects.push(.Reveal(name)),
+        .FixCalendar => { a.close_panel(); a.main = true; a.effects.push(.Show(.Main)); a.open_tab(.Connect) },
+        .Prepare(id) => { a.prep_for = if a.prep_for == id { "" } else { id }; a.refresh() },
+        .Keys => { a.keys = !a.keys; a.menu = .None },
+        .Link(url) => a.effects.push(.Open(url)),
+        .FixKeys => a.effects.push(.Open(KEYBOARD_SETTINGS)),
+        .HideNotice(i) => { let _ = a.notices.try_remove(i) },
+    }
+}
+
+pub fn App.in_panel(a: App) -> bool { if a.edit is .Some(e) { e.side == Side.Panel } else { false } }
+
+fn App.close_panel(mut a: App) {
+    if !a.panel { return }
+    if a.in_panel() { let _ = a.commit() }
+    a.panel = false
+    if a.pick is .Some(p) && p.side == Side.Panel { a.pick = .None }
+}
+
+priv fn App.flip_kind(mut a: App) {
+    let now = a.parsed().kind
+    a.kind = .Some(if now == brain.Kind.Action { .Fact } else { .Action })
+}
+
+priv fn App.open_menu(mut a: App, p: Pick, x: f32, y: f32) {
+    let choices: Vec<Do> = [.Copy]
+    if a.item(p.id) is .Some(i) {
+        choices.push(.Edit)
+        if i.kind == brain.Kind.Action { choices.push(.Check); if i.status == brain.Status.Open { choices.push(.Pin) } }
+        choices.push(.Switch)
+        if i.status == brain.Status.Open { choices.push(.Remind) }
+        choices.push(.Delete)
+    } else if p.id != "f:note" && p.id != "f:+" { choices.push(.Edit) }
+    a.pick = .Some(p.clone())
+    a.menu = .Some(Menu { pick: p.clone(), choices, x, y })
+}
+
+priv fn App.choose(mut a: App, d: Do) {
+    let .Some(m) = a.menu.clone() else { return }
+    a.menu = .None
+    let id = m.pick.id.clone()
+    match d {
+        .Copy => a.copy_row(m.pick), .Edit => a.open_edit(m.pick), .Check => a.check(id), .Pin => a.pin(id), .Delete => a.archive(id)
+        .Switch => a.switch_kind(id), .Remind => a.remind_menu(m.clone()), .Custom => a.custom_reminder(m.pick)
+        .In(minutes) => a.remind(id, .Some(a.now + minutes * 60_000)), .Tomorrow => a.remind(id, .Some(brain.tomorrow_morning(a.now, a.zone)))
+        .Soon(i) => { if i < m.soon.len() { a.remind(id, .Some(m.soon[i].start_at)) } }, .NoReminder => a.remind(id, .None)
+    }
+}
+
+priv fn App.tick(mut a: App) {
+    a.ring()
+    a.look_outside()
+    let day = a.zone.day(a.now)
+    if day != a.looked { a.looked = day; if a.ready { a.jobs.push(.Look { now: a.now }) } }
+}
+
+priv fn App.told(mut a: App, move d: Done) {
+    match move d {
+        .Ready { state, reviewed, links, blocked } => {
+            a.blocked = blocked
+            a.state = state
+            a.links = links
+            a.reviewed = reviewed
+            a.ready = true
+            for x in a.state.items.values_view() { a.learn(x) }
+            a.looked = a.zone.day(a.now)
+            a.refresh()
+            a.suggest()
+            a.ring()
+            a.look_outside()
+        },
+        .Back { ticket, report, events } => a.heard_back(ticket, report, events),
+        .Blocked { list } => a.blocked = list,
+        .Listed { ticket, list, found, why } => a.listed(ticket, list, found, why),
+        .Landed { ticket, ids, why } => a.landed(ticket, ids, why),
+        .News { ticket, entries } => {
+            let ours = true
+            for e in entries {
+                let _ = a.state.apply(e)
+                let id = touched(e.change)
+                if a.item(id) is .Some(x) { a.learn(x) }
+                if !(e.change is .SyncBase(_)) { ours = false }
+            }
+            a.settle_ticket(ticket)
+            a.sync_saved(ticket)
+            if !ours { a.sync_soon() }
+            if !entries.is_empty() { a.refresh() }
+        },
+        .Failed { ticket, why } => {
+            for w in a.waiting {
+                if w.ticket != ticket || ticket == 0 { continue }
+                // The unsaved line goes back in front of whatever was typed since.
+                let text = if a.draft.is_empty() { w.draft.clone() } else { "${w.draft}\n${a.draft}" }
+                a.kind = w.kind
+                a.set_draft(text, text.len())
+            }
+            a.settle_ticket(ticket)
+            if a.sync.stage is .Saving(_) && ticket == a.sync.ticket { a.stop_sync() }
+            a.toast = .None
+            a.notices.push("Not saved. $why")
+        },
+        .Notices { lines } => {
+            let keep: Vec<str> = []
+            for n in a.notices { if n.starts_with("Not saved.") { keep.push(n.clone()) } }
+            for l in lines { keep.push(l.clone()) }
+            a.notices = keep
+        },
+    }
+}
+
+priv fn App.settle_ticket(mut a: App, ticket: u64) {
+    let i: u64 = 0
+    while i < a.waiting.len() { if a.waiting[i].ticket == ticket { let _ = a.waiting.try_remove(i) } else { i += 1 } }
+}
+
+// ---- typing ----
+
+const KEY_AT: [Press; 8] = [.Esc, .Enter, .CmdEnter, .Tab, .Esc, .Up, .Down, .BackTab]
+
+/// What Apple's text boxes report. `at` is the one with the keyboard.
+priv fn App.heard(mut a: App, win: Win, at: u32, all: Vec<Heard>) {
+    let turn = a.turn
+    for h in all {
+        if h.id < 7 { a.tall[h.id.to_u64()] = h.height }
+        let changed = match h.id {
+            MAIN_BOX | PANEL_BOX => {
+                let c = h.text != a.draft || h.caret != a.caret
+                if h.text != a.draft { a.offers_shut = false }
+                if c { a.set_draft(h.text, h.caret) }
+                c
+            },
+            FILTER_BOX => { let c = h.text != a.filter; if c { a.filter = h.text.replace("\n", " "); a.person = ""; a.refresh_people() }; c },
+            TEXT_BOX => { a.change_edit { mut e => e.text = h.text.clone(); e.caret = h.caret }; true },
+            DUE_BOX => { a.change_edit { mut e => if e.due != h.text { e.problem = "" }; e.due = h.text.replace("\n", " ") }; true },
+            FIND_BOX => { if a.edit is .Some(e) && e.find != h.text { a.change_edit { mut e => e.find = h.text.replace("\n", " ") }; a.find_tags() }; true },
+            _ => false,
+        }
+        let _ = changed
+        let keys = h.keys
+        while keys != 0 {
+            let k = keys & 255
+            keys = keys >> 8
+            a.press_in(win, h.id, if k < 8 { KEY_AT[k] } else { .Cmd(k.to_u32()) })
+        }
+        if h.rest.is_empty() { continue }
+        if h.id == MAIN_BOX || h.id == PANEL_BOX { a.set_draft("${a.draft}${h.rest}", a.draft.len() + h.rest.len()) }
+        // Quick typing after Tab belongs to the box that Tab went to.
+        else if a.edit is .Some(e) {
+            let to = e.at
+            a.change_edit { mut e =>
+                if to == TEXT_BOX { e.text = "${e.text}${h.rest}"; e.caret = e.text.len() } else if to == DUE_BOX { e.due = "${e.due}${h.rest}" } else { e.find = "${e.find}${h.rest}" }
+            }
+        }
+    }
+    // The person clicked into a box, or out of one.
+    let was = if win == Win.Panel { a.panel_box } else { a.main_box }
+    // `at` was read before the keys above. If one of them moved the keyboard, it is out of date.
+    if at == was || a.turn != turn { return }
+    if a.edit is .Some(e) && (e.side == Side.Panel) == (win == Win.Panel) {
+        if at == TEXT_BOX || at == DUE_BOX || at == FIND_BOX { a.change_edit { mut e => e.at = at } }
+        // A press on a button takes the keyboard from the box before the button is heard. The box takes it back, and nothing is saved.
+        // A press outside the editor sends its own message, and that one saves.
+        else if at == 0 { a.focus(win, e.at); return }
+        else if !a.leave() { return }
+    }
+    if win == Win.Panel { a.panel_box = at } else { a.main_box = at }
+    if at != 0 { a.pick = if a.edit is .Some(_) { a.pick } else { .None } }
+}
+
+/// Keys caught by a text box.
+priv fn App.press_in(mut a: App, win: Win, id: u32, key: Press) {
+    if key is .Cmd(_) { a.press(win, key); return }
+    match id {
+        MAIN_BOX | PANEL_BOX => {
+            let open = !a.offers.is_empty()
+            match key {
+                // With the list open, Enter only adds the tag. The next Enter saves.
+                .Enter => { if open { a.accept(a.offer) } else { a.capture(false) } },
+                .CmdEnter => a.capture(true),
+                .Tab => { if open { a.accept(a.offer) } },
+                .Up => { if open { a.choose_offer(a.offers.len() - 1) } },
+                .Down => { if open { a.choose_offer(1) } else { a.step(win, true) } },
+                .Esc => {
+                    if open {
+                        // Refusing the suggestions means the word is meant as typed.
+                        if a.sigil_at() is .Some(from) { for t in brain.parse_tags(a.draft[from..std.num.min(a.caret, a.draft.len())]) { let _ = a.exact.insert(brain.entity_key(t.tag)) } }
+                        a.offers = []
+                        a.offers_shut = true
+                    }
+                    // The panel keeps an unfinished line for next time.
+                    else if win == Win.Panel { a.close_panel() }
+                    else if !a.draft.is_empty() { a.set_draft("", 0); a.kind = .None }
+                    else { a.focus(win, 0) }
+                },
+                _ => {},
+            }
+        },
+        FILTER_BOX => {
+            match key {
+                .Up | .Down => a.next_person(key == Press.Down),
+                .Enter => { if a.finds().is_empty() { a.open_edit(Pick { side: .Page, id: "f:person" }) } else { let _ = a.pick_row(.Page, 0) } },
+                .Esc => { if a.filter.is_empty() { a.focus(win, 0) } else { a.filter = ""; a.refresh_people() } },
+                _ => {},
+            }
+        },
+        _ => {
+            match key {
+                .Enter => { if id == FIND_BOX && a.edit is .Some(e) && !e.found.is_empty() { a.add_tag(0) } else { let _ = a.commit() } },
+                .CmdEnter => { let _ = a.commit() },
+                .Esc => a.close_edit(),
+                .Tab | .BackTab => a.next_box(win, id, key == Press.Tab),
+                _ => {},
+            }
+        },
+    }
+}
+
+/// `Tab` moves between the boxes of an open editor.
+priv fn App.next_box(mut a: App, win: Win, id: u32, forward: bool) {
+    let .Some(e) = a.edit.clone() else { return }
+    if !(e.target is .Item(_)) { return }
+    let list: Vec<u32> = if e.kind == brain.Kind.Action { [TEXT_BOX, DUE_BOX, FIND_BOX] } else { [TEXT_BOX, FIND_BOX] }
+    let at: u64 = 0
+    for i in 0..list.len() { if list[i] == id { at = i } }
+    a.focus(win, list[(at + if forward { 1 } else { list.len() - 1 }) % list.len()])
+}
+
+pub fn App.press(mut a: App, win: Win, key: Press) {
+    if key is .Cmd(c) {
+        if a.edit is .Some(_) && c != 'c' && !a.leave() { return }
+        match c {
+            'k' => { a.menu = .None; a.keys = false; a.focus(win, if win == Win.Panel { PANEL_BOX } else { MAIN_BOX }) },
+            '1' => a.open_tab(.Stream),
+            '2' => a.open_tab(.Ask),
+            '3' => a.open_tab(.Meetings),
+            '4' => a.open_tab(.Find),
+            '5' => a.open_tab(.Work),
+            ',' => a.open_tab(.Connect),
+            '[' => a.travel(false),
+            ']' => a.travel(true),
+            'f' => a.open_tab(.Find),
+            't' => { if a.edit is .None && !a.draft.is_empty() { a.flip_kind() } },
+            '/' => { a.keys = !a.keys; a.menu = .None },
+            'c' => { if a.pick is .Some(p) { a.copy_row(p) } },
+            'z' => { if a.toast is .Some(t) && !t.undo.is_empty() { a.act(.Undo) } },
+            _ => {},
+        }
+        return
+    }
+    if a.menu.clone() is .Some(m) {
+        let n = m.choices.len()
+        match key {
+            .Esc => a.menu = .None,
+            .Down => a.menu = .Some(Menu { at: (m.at + 1) % n, ..m }),
+            .Up => a.menu = .Some(Menu { at: (m.at + n - 1) % n, ..m }),
+            .Enter | .Space => a.choose(m.choices[m.at]),
+            _ => {},
+        }
+        return
+    }
+    if a.keys { if key == Press.Esc { a.keys = false }; return }
+    if a.edit is .Some(_) { if key == Press.Esc { a.close_edit() } else if key == Press.Enter { let _ = a.commit() }; return }
+    if key == Press.Up || key == Press.Down { a.step(win, key == Press.Down); return }
+    if key == Press.Esc {
+        if win == Win.Panel { a.close_panel() }
+        else if a.pick is .Some(_) { a.pick = .None }
+        else if !a.filter.is_empty() && a.tab == Tab.Find { a.filter = ""; a.refresh_people() }
+        return
+    }
+    let .Some(p) = a.pick.clone() else { return }
+    if (p.side == Side.Panel) != (win == Win.Panel) { return }
+    let in_review = p.side == Side.Owe && !a.review.is_empty()
+    match key {
+        .Left => a.sideways(false),
+        .Right => a.sideways(true),
+        .Space => a.check(p.id),
+        .Enter => a.open_edit(p),
+        .Earlier | .Later => { if p.side == Side.Today { a.nudge(p.id, key == Press.Later) } },
+        .Ch(c) => match c {
+            'e' => a.open_edit(p),
+            't' => a.pin(p.id),
+            'm' => a.open_menu(p, -1.0, -1.0),
+            's' => a.switch_kind(p.id),
+            'r' => a.remind_menu(Menu { pick: p, choices: [], x: -1.0, y: -1.0 }),
+            'k' => { if in_review { a.act(.Keep(p.id.clone())) } },
+            'n' => { if in_review { a.act(.NotToday(p.id.clone())) } },
+            _ => {},
+        },
+        _ => {},
+    }
+}

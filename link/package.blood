@@ -1,0 +1,32 @@
+/// The only code that reaches outside the app: the calendar (read only), Reminders and the `claude` command.
+/// link/no_calendar_writes.sh runs in every build and refuses a call that could change a calendar.
+Package {
+    name: "blood_link"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Fs, .Process, .Clock, .Env, .Scheduler, .Stdio, .Random]
+    ffi: Ffi {
+        // Every macOS call this package can make.
+        symbols: [
+            "EKEventStore", "alloc", "init", "authorizationStatusForEntityType:",
+            "requestFullAccessToEventsWithCompletion:", "requestFullAccessToRemindersWithCompletion:",
+            "predicateForEventsWithStartDate:endDate:calendars:", "eventsMatchingPredicate:", "count",
+            "NSDate", "dateWithTimeIntervalSince1970:", "timeIntervalSince1970",
+            "startDate", "endDate", "isAllDay", "status", "attendees", "name", "participantStatus", "participantType", "isCurrentUser",
+            "EKReminder", "reminderWithEventStore:", "setTitle:", "title", "setCalendar:", "source",
+            "calendarsForEntityType:", "objectAtIndex:", "arrayWithObject:", "NSArray", "saveReminder:commit:error:", "removeReminder:commit:error:",
+            "calendarItemIdentifier", "calendarItemWithIdentifier:",
+            "NSString", "stringWithUTF8String:", "UTF8String", "isEqualToString:", "objc_release", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+            "_Block_copy", "self",
+            // Reading and writing the test list in Reminders.
+            "predicateForRemindersInCalendars:", "fetchRemindersMatchingPredicate:completion:", "NSMutableArray", "setArray:", "NSLock", "lock", "unlock",
+            "dispatch_semaphore_create", "dispatch_semaphore_wait", "dispatch_semaphore_signal", "dispatch_time",
+            "calendar", "calendarIdentifier", "notes", "setNotes:", "isCompleted", "setCompleted:", "lastModifiedDate", "dueDateComponents", "setDueDateComponents:",
+            "NSDateComponents", "year", "month", "day", "hour", "minute", "setYear:", "setMonth:", "setDay:", "setHour:", "setMinute:",
+        ]
+        macos: Link { frameworks: ["Foundation", "EventKit"] }
+    }
+    deps: [
+        Dep { name: "brain", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+}

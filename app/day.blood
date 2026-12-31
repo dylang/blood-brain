@@ -1,0 +1,307 @@
+/// A full workday by keyboard, played in the real windows. The keys are posted inside this process, so macOS asks for nothing.
+namespace blood_brain
+
+shareable extern service Fake {
+    @objc_class("NSEvent") fn events() -> Object
+    @objc("windowNumber") fn number(window: Object) -> i64
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key(cls: Object, kind: u64, move at: Pair, mods: u64, time: f64, window: i64, context: Option<Object>, chars: Object, plain: Object, again: bool, code: u16) -> Option<Object>
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse(cls: Object, kind: u64, move at: Pair, mods: u64, time: f64, window: i64, context: Option<Object>, number: i64, clicks: i64, pressure: f32) -> Option<Object>
+    @objc("postEvent:atStart:") fn send(app: Object, event: Object, first: bool)
+}
+
+/// `keys` is typed as it stands, except for names such as `<Enter>` or `<Cmd K>`. `<Click A>B>` clicks what is drawn there, and `<Drag A>B|C>D>` drags one thing onto another. `<Hold` does not let go. `=` stands for the row with that text. `ok` says when the step is done.
+pub struct Step { pub name: str, pub keys: str, pub panel: bool = false, pub shot: str = "", pub wait: u64 = 3, pub ok: fn(App) -> bool }
+
+pub struct Play { pub steps: Vec<Step>, pub at: u64 = 0, pub call_main: bool = false, pub call_links: bool = false, pub shots: str = "", pub shoot: str = "", sent: bool = false, since: u64 = 0, pub worst: u64 = 0, pub status: u8 = 0 }
+
+/// What the next step clicks on.
+fn Play.aim(p: Play) -> str {
+    if p.sent || p.at >= p.steps.len() { return "" }
+    let k = p.steps[p.at].keys
+    for word in ["<Click ", "<Drag ", "<Hold "] { if k.starts_with(word) { return k[word.len()..k.len() - 1].clone() } }
+    ""
+}
+
+/// One turn of the play. `None` when it is over.
+fn Play.turn(p: Play, a: App, hosts: [u64; 2], b: Boxes, aim: Vec<ui.Rect>) -> Option<Play> needs { Kit, Fake, std.sys.Stdio } {
+    let q = p.clone()
+    if q.at >= q.steps.len() { return .None }
+    let s = q.steps[q.at].clone()
+    let now = std.perf.now_ns()
+    if !q.sent {
+        if q.since == 0 { q.since = now }
+        // The keyboard must be where the app wants it before the next key.
+        if now - q.since < 60_000_000 { return .Some(q) }
+        let want = q.aim()
+        if !want.is_empty() {
+            // Not drawn yet, or still sliding into place.
+            if aim.len() < want.split("|").len() || now - q.since < 400_000_000 {
+                if now - q.since < 3_000_000_000 { return .Some(q) }
+                std.sys.Stdio.eprintln("FAIL  ${s.name}: nothing is drawn at $want")
+                q.status = 1
+                q.at = q.steps.len()
+                return .Some(q)
+            }
+            post_mouse(if s.panel { hosts[1] } else { hosts[0] }, aim, !s.keys.starts_with("<Hold"))
+        }
+        // The shortcut itself belongs to macOS, which only takes it from a real keyboard. This is what Blood sends when it comes.
+        else if s.keys == "<Panel>" { let _ = Kit.post(hosts[1], ui.engine.EV_HOTKEY.to_u64(), 0, 1, 0) }
+        else if s.keys == "<Show>" { q.call_main = true }
+        // The link to it is in the title bar, which takes no clicks while the screen is locked.
+        else if s.keys == "<Connections>" { q.call_links = true }
+        else { for k in split_keys(s.keys) { post_key(if s.panel { hosts[1] } else { hosts[0] }, k) } }
+        q.sent = true
+        q.since = std.perf.now_ns()
+        return .Some(q)
+    }
+    let took = now - q.since
+    let ok = s.ok
+    if ok(a) {
+        // A picture waits for movement to end.
+        if !s.shot.is_empty() && took < 700_000_000 { return .Some(q) }
+        if !s.shot.is_empty() { q.shoot = "${q.shots}/${s.shot}.png" }
+        std.sys.Stdio.eprintln("ok    ${took / 1_000_000} ms  ${s.name}")
+        if took > q.worst { q.worst = took }
+        q.at += 1
+        q.sent = false
+        q.since = 0
+        return .Some(q)
+    }
+    if took > s.wait * 1_000_000_000 {
+        std.sys.Stdio.eprintln("FAIL  ${s.name}: box ${a.main_box}/${a.panel_box}, tab ${a.tab}, draft ${a.draft.len()} letters, edit ${a.edit is .Some(_)}, menu ${if a.menu is .Some(m) { "${m.at}" } else { "none" }}, toast ${a.toast is .Some(_)}, pick ${if a.pick is .Some(k) { "${k.side} ${k.id}" } else { "none" }}")
+        q.status = 1
+        q.at = q.steps.len()
+    }
+    .Some(q)
+}
+
+/// A press and release in the middle of the first place, or a drag from there to the second.
+fn post_mouse(host: u64, places: Vec<ui.Rect>, let_go: bool) needs { Kit, Fake } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let .Some(w) = Kit.window(host) else { return }
+    let tall = Kit.bounds(Kit.content(w)).h
+    let from = places[0]
+    let to = places[places.len() - 1]
+    let steps: Vec<(u64, f32)> = [(1, 0.0)]
+    if places.len() > 1 { for t in [0.1f32, 0.4, 0.7, 1.0] { steps.push((6, t)) } }
+    if let_go { steps.push((2, 1.0)) }
+    for (kind, t) in steps {
+        let x = (from.x + from.w / 2.0) * (1.0 - t) + (to.x + to.w / 2.0) * t
+        let y = (from.y + from.h / 2.0) * (1.0 - t) + (to.y + to.h / 2.0) * t
+        if Fake.mouse(Fake.events(), kind, Pair { x: x.to_f64(), y: tall - y.to_f64() }, 0, 0.0, Fake.number(w), .None, 0, 1, if kind == 2 { 0.0 } else { 1.0 }) is .Some(e) { Fake.send(Kit.app(Kit.apps()), e, false) }
+    }
+}
+
+fn split_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i..i + 1] == "<" {
+            let end = i
+            while text[end..end + 1] != ">" { end += 1 }
+            out.push(text[i..end + 1].clone())
+            i = end + 1
+            continue
+        }
+        let n = std.text.decode_char(text, i).len
+        out.push(text[i..i + n].clone())
+        i += n
+    }
+    out
+}
+
+const LETTER_KEYS: str = "a0 s1 d2 f3 h4 g5 z6 x7 c8 v9 b11 q12 w13 e14 r15 y16 t17 118 219 320 421 523 [33 ]30 o31 u32 i34 p35 l37 j38 k40 n45 m46 /44"
+
+fn post_key(host: u64, key: str) needs { Kit, Fake } {
+    let mods: u64 = 0
+    let name = key.clone()
+    if key.starts_with("<") {
+        name = key[1..key.len() - 1].clone()
+        for (word, bit) in [("Cmd ", CMD), ("Shift ", SHIFT), ("Alt ", ALT), ("Ctrl ", CTRL)] { if name.starts_with(word) { mods = mods | bit; name = name[word.len()..name.len()].clone() } }
+    }
+    let (chars, code): (str, u64) = match name {
+        "Enter" => ("\r", 36), "Tab" => ("\t", 48), "Esc" => ("\u{1b}", 53), "Space" => (" ", 49), " " => (" ", 49)
+        "Up" => ("\u{F700}", 126), "Down" => ("\u{F701}", 125), "Left" => ("\u{F702}", 123), "Right" => ("\u{F703}", 124)
+        _ => {
+            let lower = std.text.lower(name)
+            let found: u64 = 10
+            for w in LETTER_KEYS.split(" ") { if w.starts_with(lower) { found = std.num.parse_u64(w[1..w.len()]) ?? 10 } }
+            (if key.starts_with("<") { lower } else { name.clone() }, found)
+        }
+    }
+    if code >= 123 { mods = mods | (1 << 23) | (1 << 21) }
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let .Some(w) = Kit.window(host) else { return }
+    for kind in [10u64, 11] {
+        if Fake.key(Fake.events(), kind, Pair {}, mods, 0.0, Fake.number(w), .None, string(chars), string(chars), false, code.to_u16()) is .Some(e) { Fake.send(Kit.app(Kit.apps()), e, false) }
+    }
+}
+
+priv fn has_item(a: App, text: str) -> Option<brain.Item> {
+    for x in a.state.items.values_view() { if x.clean_text == text && x.status != brain.Status.Archived { return .Some(x.clone()) } }
+    .None
+}
+
+priv fn picked(a: App) -> Option<brain.Item> { if a.pick is .Some(p) { a.item(p.id) } else { .None } }
+
+pub fn workday() -> Vec<Step> {
+    [
+        Step { name: "open, ready to type", keys: "", ok: { a => a.ready && a.main_box == MAIN_BOX } },
+        Step { name: "save a fact", keys: "The build is green again<Enter>", ok: { a => a.draft.is_empty() && has_item(a, "The build is green again") is .Some(x) && x.kind == brain.Kind.Fact } },
+        Step { name: "accept a person with Tab", keys: "Ask @tom<Tab>", ok: { a => a.draft == "Ask @tomas-vega " } },
+        Step { name: "save an action due today", keys: "for the logs by 11:30pm<Enter>", ok: { a => has_item(a, "Ask Tomas Vega for the logs by 11:30pm") is .Some(x) && x.today_date is .Some(_) && x.tags.len() == 1 && x.due_has_time } },
+        Step { name: "one suggestion", keys: "Send the pilot #self", ok: { a => a.offers.len() == 1 } },
+        Step { name: "Down makes it glow", keys: "<Down>", ok: { a => a.glow_ns is .Some(_) && a.main_box == MAIN_BOX } },
+        Step { name: "the glow ends", keys: "", ok: { a => a.glow_ns is .None && a.offers.len() == 1 } },
+        Step { name: "Enter adds the tag and does not save", keys: "<Enter>", ok: { a => a.draft == "Send the pilot #self-serve-runners " && a.offers.is_empty() } },
+        Step { name: "the next Enter saves", keys: "<Enter>", ok: { a => a.draft.is_empty() && has_item(a, "Send the pilot Self-serve runners") is .Some(_) } },
+        Step { name: "Enter on a new tag only adds it", keys: "Send the fans to #basement<Enter>", ok: { a => a.draft == "Send the fans to #basement " && a.offers.is_empty() } },
+        Step { name: "and the next Enter saves", keys: "<Enter>", ok: { a => a.draft.is_empty() && has_item(a, "Send the fans to #basement") is .Some(_) } },
+        Step { name: "drag a fact to what I owe", keys: "<Drag page>panes>left>lists>What I know>know>=The build is green again|page>panes>left>lists>What I owe>", ok: { a => has_item(a, "The build is green again") is .Some(x) && x.kind == brain.Kind.Action && a.carry is .None } },
+        Step { name: "Cmd Z puts it back", keys: "<Cmd Z>", ok: { a => has_item(a, "The build is green again") is .Some(x) && x.kind == brain.Kind.Fact } },
+        Step { name: "the field again", keys: "<Cmd K>", ok: { a => a.main_box == MAIN_BOX } },
+        Step { name: "two lines", keys: "Door code<Shift Enter>ask Maya first", ok: { a => a.draft == "Door code\nask Maya first" && a.tall[1] > 30.0 } },
+        Step { name: "Cmd T makes it an action", keys: "<Cmd T>", ok: { a => a.parsed().kind == brain.Kind.Action } },
+        Step { name: "Cmd Enter pins it", keys: "<Cmd Enter>", ok: { a => has_item(a, "Door code\nask Maya first") is .Some(x) && x.kind == brain.Kind.Action && x.today_date is .Some(_) } },
+        Step { name: "a question stays in the field", keys: "Who owns the build?<Enter>", ok: { a => a.draft == "Who owns the build?" && a.toast is .Some(_) } },
+        Step { name: "Esc clears the field", keys: "<Esc>", ok: { a => a.draft.is_empty() } },
+        Step { name: "Down leaves the field for the first fact", keys: "<Down>", ok: { a => a.main_box == 0 && picked(a) is .Some(x) && x.clean_text == "The build is green again" } },
+        Step { name: "E edits it", keys: "e", ok: { a => a.edit is .Some(_) && a.main_box == TEXT_BOX } },
+        Step { name: "Enter saves the edit", keys: " today<Enter>", ok: { a => a.edit is .None && has_item(a, "The build is green again today") is .Some(_) } },
+        Step { name: "E again", keys: "e", ok: { a => a.edit is .Some(_) && a.main_box == TEXT_BOX } },
+        Step { name: "type over it", keys: " nonsense", ok: { a => a.edit is .Some(e) && e.text.ends_with("nonsense") } },
+        Step { name: "Esc drops an edit", keys: "<Esc>", ok: { a => a.edit is .None && has_item(a, "The build is green again today") is .Some(_) && a.pick is .Some(_) } },
+        Step { name: "R asks when to remind", keys: "r", ok: { a => a.menu is .Some(m) && m.x > 0.0 && m.choices.len() >= 4 } },
+        Step { name: "the last choice takes a time", keys: "<Up><Enter>", ok: { a => a.main_box == TEXT_BOX && a.edit is .Some(e) && e.target is .Remind(_) } },
+        Step { name: "in 1 minute", keys: "in 1 minute<Enter>", ok: { a => a.edit is .None && a.next_ring is .Some(_) } },
+        Step { name: "Right moves to what I owe", keys: "<Right>", ok: { a => a.pick is .Some(p) && p.side == Side.Owe } },
+        Step { name: "T takes it off Today", keys: "t", ok: { a => picked(a) is .Some(x) && x.today_date is .None } },
+        Step { name: "Cmd Z puts it back", keys: "<Cmd Z>", ok: { a => picked(a) is .Some(x) && x.today_date is .Some(_) } },
+        Step { name: "Space checks it off", keys: "<Space>", ok: { a => has_item(a, "Door code\nask Maya first") is .Some(x) && x.status == brain.Status.Done } },
+        Step { name: "M opens the menu", keys: "m", ok: { a => a.menu is .Some(m) && m.x > 0.0 } },
+        Step { name: "Enter copies", keys: "<Enter>", ok: { a => a.menu is .None && a.toast is .Some(t) && t.text == "Copied" } },
+        Step { name: "Right again reaches Today", keys: "<Right>", ok: { a => a.pick is .Some(p) && p.side == Side.Today } },
+        Step { name: "up to the first one, with no time", keys: "<Up><Up><Up><Down>", ok: { a => a.main_box == MAIN_BOX || a.pick is .Some(_) } },
+        Step { name: "back to the field and to Today", keys: "<Cmd K><Down><Right><Right>", ok: { a => a.pick is .Some(p) && p.side == Side.Today && picked(a) is .Some(x) && !x.due_has_time } },
+        Step { name: "Alt Down gives it a time", keys: "<Alt Down>", ok: { a => picked(a) is .Some(x) && x.due_has_time } },
+        Step { name: "Alt Up moves it 15 minutes", keys: "<Alt Up>", ok: { a => picked(a) is .Some(x) && x.due_at is .Some(at) && at / 60_000 % 60 == 45 } },
+        Step { name: "Cmd F goes to Find", keys: "<Cmd F>", ok: { a => a.tab == Tab.Find && a.main_box == FILTER_BOX } },
+        Step { name: "words from anywhere in a record find it", keys: "nexus designer", ok: { a => a.tab == Tab.Find && a.filter == "nexus designer" && a.hits.len() == 1 && a.hit_notes.is_empty() && a.person == "person/ines-halloran" } },
+        Step { name: "Enter opens the record", keys: "<Enter>", ok: { a => a.pick is .Some(p) && p.id == "f:name" } },
+        Step { name: "down to Add a detail", keys: "<Down><Down><Down><Down><Down>", ok: { a => a.pick is .Some(p) && p.id == "f:+" } },
+        Step { name: "Enter opens it", keys: "<Enter>", ok: { a => a.main_box == TEXT_BOX } },
+        Step { name: "add a detail", keys: "Desk: 4B<Enter>", ok: { a => a.edit is .None && a.entity("person/ines-halloran").details.len() == 4 } },
+        Step { name: "down to the note, and open it", keys: "<Down><Down><Down><Down><Down><Down><Down><Down><Enter>", ok: { a => a.main_box == TEXT_BOX && a.pick is .Some(p) && p.id == "f:note" } },
+        Step { name: "add a note about them", keys: "Likes short agendas<Enter>", ok: { a => a.edit is .None && has_item(a, "Likes short agendas") is .Some(x) && x.tags.len() == 1 } },
+        Step { name: "Cmd [ goes back", keys: "<Cmd [>", ok: { a => a.tab != Tab.Find || a.person != "person/ines-halloran" } },
+        Step { name: "Cmd ] goes forward", keys: "<Cmd ]>", ok: { a => a.tab == Tab.Find && a.person == "person/ines-halloran" } },
+        Step { name: "to the last name, which scrolls the list", keys: "<Cmd F>", ok: { a => a.main_box == FILTER_BOX } },
+        Step { name: "Esc empties the filter", keys: "<Esc>", ok: { a => a.filter.is_empty() && a.hits.len() > 9 } },
+        Step { name: "a click opens the field for a new person", keys: "<Click page>panes>left>find>index>names>f:person>", ok: { a => a.edit is .Some(_) && a.main_box == TEXT_BOX } },
+        Step { name: "a name", keys: "Zed Nobody", ok: { a => a.edit is .Some(e) && e.text == "Zed Nobody" && a.off < 1.0 } },
+        Step { name: "a click on Cancel adds nobody", keys: "<Click page>panes>left>find>index>names>f:person>acts>cancel>", ok: { a => a.edit is .None && a.main_box == FILTER_BOX && !a.state.entities.contains("person/zed-nobody") } },
+        Step { name: "names scrolled", keys: "<Down><Down><Down><Down><Down><Down><Down><Down><Down><Down><Down><Down>", ok: { a => a.scroll.0 > 20.0 } },
+        Step { name: "Cmd 1 leaves", keys: "<Cmd 1>", ok: { a => a.tab == Tab.Stream && a.scroll_to is .None && a.scroll.0 == 0.0 } },
+        Step { name: "Cmd [ returns to the same scroll position", keys: "<Cmd [>", ok: { a => a.tab == Tab.Find && a.scroll_to is .None && a.scroll.0 > 20.0 } },
+        Step { name: "Cmd F again", keys: "<Cmd F>", ok: { a => a.main_box == FILTER_BOX && a.filter.is_empty() } },
+        Step { name: "find a note by its words", keys: "nightly suite", ok: { a => a.hit_notes.len() == 1 && a.main_box == FILTER_BOX } },
+        Step { name: "down to it", keys: "<Down><Down><Down><Down>", ok: { a => a.person.starts_with("note/") } },
+        Step { name: "Enter goes to it", keys: "<Enter>", ok: { a => picked(a) is .Some(x) && x.clean_text.contains("nightly suite") } },
+        Step { name: "Cmd / shows every key", keys: "<Cmd />", ok: { a => a.keys } },
+        Step { name: "Esc closes it", keys: "<Esc>", ok: { a => !a.keys } },
+        Step { name: "Cmd 5 is Work Complete", keys: "<Cmd 5>", ok: { a => a.tab == Tab.Work && a.work.any(|x| x.clean_text.starts_with("Door code")) && !a.state.entities.contains("person/zed-nobody") } },
+        Step { name: "a click opens Connections", keys: "<Click page>top>sides>connect>", ok: { a => a.tab == Tab.Connect && a.works(.Calendar) && !a.works(.Ai) } },
+        Step { name: "Change shows the choices", keys: "<Click page>panes>left>connect>Calendar>head>change>", ok: { a => a.changing == .Some(.Calendar) } },
+        Step { name: "the calendar file is read by its own thread", keys: "<Click page>panes>left>connect>Calendar>choices>Calendar file>", ok: { a => a.works(.Calendar) && a.meetings.len() == 5 && a.cal.len() == 15 } },
+        Step { name: "test the phone card", keys: "<Click page>panes>left>connect>Phone>head>test>", ok: { a => a.links.phone_test is .Some(_) && a.links.ai_test is .None } },
+        Step { name: "the choices again", keys: "<Click page>panes>left>connect>Calendar>head>change>", ok: { a => a.changing == .Some(.Calendar) } },
+        Step { name: "back to the sample meetings", keys: "<Click page>panes>left>connect>Calendar>choices>Sample meetings>", ok: { a => a.works(.Calendar) && a.meetings.len() == 5 && a.cal.is_empty() } },
+        Step { name: "Cmd 1 is Stream", keys: "<Cmd 1><Cmd K>", ok: { a => a.tab == Tab.Stream && a.main_box == MAIN_BOX } },
+        Step { name: "the shortcut opens the panel", keys: "<Panel>", ok: { a => a.panel && a.panel_box == PANEL_BOX && a.panel_on && a.off < 1.0 } },
+        Step { name: "save from the panel", keys: "Call the venue by 11pm<Enter>", panel: true, ok: { a => a.draft.is_empty() && has_item(a, "Call the venue by 11pm") is .Some(x) && x.kind == brain.Kind.Action && a.off < 1.0 } },
+        Step { name: "Down picks what was just saved", keys: "<Down>", panel: true, ok: { a => a.panel_box == 0 && picked(a) is .Some(x) && x.clean_text == "Call the venue by 11pm" } },
+        Step { name: "M opens its menu", keys: "m", panel: true, ok: { a => a.menu is .Some(m) && m.x > 0.0 } },
+        Step { name: "Esc closes only the menu", keys: "<Esc>", panel: true, ok: { a => a.menu is .None && a.panel } },
+        Step { name: "E edits in the panel", keys: "e", panel: true, ok: { a => a.edit is .Some(_) && a.panel_box == TEXT_BOX && a.off < 1.0 } },
+        Step { name: "and saves there", keys: " sharp<Enter>", panel: true, ok: { a => a.edit is .None && has_item(a, "Call the venue by 11pm sharp") is .Some(_) } },
+        Step { name: "Cmd K goes to the field", keys: "<Cmd K>", panel: true, ok: { a => a.panel_box == PANEL_BOX } },
+        Step { name: "an unfinished line", keys: "half a tho", panel: true, ok: { a => a.draft == "half a tho" } },
+        Step { name: "Esc closes the panel", keys: "<Esc>", panel: true, ok: { a => !a.panel } },
+        Step { name: "the shortcut brings the line back", keys: "<Panel>", ok: { a => a.panel && a.draft == "half a tho" && a.panel_on } },
+        Step { name: "finish and save it", keys: "ught<Enter>", panel: true, ok: { a => has_item(a, "Half a thought") is .Some(_) } },
+        Step { name: "the shortcut closes it too", keys: "<Panel>", ok: { a => !a.panel } },
+        Step { name: "the button opens it", keys: "<Click page>top>sides>panel>", ok: { a => a.panel && a.panel_box == PANEL_BOX && a.panel_on && a.off < 1.0 } },
+        Step { name: "and typing goes into it", keys: "From the button<Enter>", panel: true, ok: { a => has_item(a, "From the button") is .Some(_) } },
+        Step { name: "Esc closes it again", keys: "<Esc>", panel: true, ok: { a => !a.panel } },
+        Step { name: "Cmd W closes the window and nothing else", keys: "<Cmd w>", ok: { a => !a.main } },
+        Step { name: "the panel still opens", keys: "<Panel>", ok: { a => a.panel && a.panel_on } },
+        Step { name: "Open Blood Brain brings the window back", keys: "<Show>", ok: { a => a.main && !a.panel && a.main_on } },
+        Step { name: "the reminder comes", keys: "", wait: 70, ok: { a => a.ringing().len() == 1 && a.next_ring is .None } },
+        Step { name: "Cmd Q quits", keys: "<Cmd q>", ok: { _ => false } },
+    ]
+}
+
+/// The same windows, stopped where a picture is useful. Apple's text boxes do not show in these pictures, so `plain` draws their text.
+pub fn tour() -> Vec<Step> {
+    [
+        Step { name: "stream", keys: "", shot: "1-stream", ok: { a => a.ready } },
+        Step { name: "suggestions", keys: "Ask @tom", shot: "2-suggestions", ok: { a => !a.offers.is_empty() } },
+        Step { name: "accept", keys: "<Enter>for the logs by 3pm", shot: "3-chips", ok: { a => a.draft == "Ask @tomas-vega for the logs by 3pm" } },
+        Step { name: "save", keys: "<Enter>", shot: "4-saved", ok: { a => a.draft.is_empty() } },
+        Step { name: "one suggestion", keys: "Plan #self", ok: { a => a.offers.len() == 1 } },
+        Step { name: "glow", keys: "<Down>", shot: "4b-one", ok: { a => a.offers.len() == 1 } },
+        Step { name: "drop it", keys: "<Esc><Esc>", ok: { a => a.draft.is_empty() } },
+        Step { name: "leave the field", keys: "<Down>", ok: { a => a.main_box == 0 } },
+        Step { name: "pick", keys: "<Right>", ok: { a => a.pick is .Some(p) && p.side == Side.Owe } },
+        Step { name: "menu", keys: "m", shot: "5-menu", ok: { a => a.menu is .Some(m) && m.x > 0.0 } },
+        Step { name: "close it", keys: "<Esc>", ok: { a => a.menu is .None } },
+        Step { name: "when to remind", keys: "r", shot: "5b-remind", ok: { a => a.menu is .Some(m) && m.x > 0.0 } },
+        Step { name: "in 10 minutes", keys: "<Enter>", shot: "5c-reminder", ok: { a => a.menu is .None && a.next_ring is .Some(_) } },
+        Step { name: "editor", keys: "e", shot: "6-edit", ok: { a => a.main_box == TEXT_BOX } },
+        Step { name: "close the editor", keys: "<Esc>", ok: { a => a.edit is .None && a.main_box == 0 } },
+        Step { name: "to the field", keys: "<Cmd K>", ok: { a => a.main_box == MAIN_BOX } },
+        Step { name: "a new tag", keys: "The lake house fits twelve #offsite <Enter>", ok: { a => a.draft.is_empty() && a.facts.any(|x| x.clean_text.starts_with("The lake house")) } },
+        Step { name: "people", keys: "<Esc>", ok: { a => a.edit is .None } },
+        Step { name: "people list", keys: "<Cmd F>", shot: "7-find", ok: { a => a.main_box == FILTER_BOX } },
+        Step { name: "search", keys: "nexus", shot: "7b-find-nexus", ok: { a => a.filter == "nexus" } },
+        Step { name: "to a note", keys: "<Down><Down><Down><Down><Down><Down>", shot: "7c-find-note", ok: { a => a.person.starts_with("note/") } },
+        Step { name: "sheet", keys: "<Cmd />", shot: "8-keys", ok: { a => a.keys } },
+        Step { name: "back", keys: "<Esc>", ok: { a => !a.keys } },
+        Step { name: "stream again", keys: "<Cmd 1>", ok: { a => a.tab == Tab.Stream } },
+        Step { name: "check one off", keys: "<Down><Right><Space>", shot: "8b-done", ok: { a => a.owed.any(|x| x.status == brain.Status.Done) } },
+        Step { name: "work complete", keys: "<Cmd 5>", shot: "8c-work", ok: { a => a.tab == Tab.Work && a.work.len() > 1 } },
+        Step { name: "stream to drag in", keys: "<Cmd 1>", ok: { a => a.tab == Tab.Stream } },
+        Step { name: "drag", keys: "<Hold page>panes>left>lists>What I know>know>=The lake house fits twelve #offsite|page>panes>left>lists>What I owe>", shot: "8d-drag", ok: { a => a.carry is .Some(_) } },
+        Step { name: "panel", keys: "<Panel>", panel: true, shot: "9-panel", ok: { a => a.panel_on } },
+        Step { name: "panel edit", keys: "<Down>", panel: true, ok: { a => a.panel_box == 0 } },
+        Step { name: "panel editor", keys: "e", panel: true, shot: "10-panel-edit", ok: { a => a.panel_box == TEXT_BOX } },
+    ]
+}
+
+/// Connections, the countdown and Get ready. Clicks only, so it also works while the screen is locked.
+/// Put a calendar file with a meeting in 8 minutes in the folder first, or the button for it is not there.
+pub fn links_tour() -> Vec<Step> {
+    [
+        Step { name: "open", keys: "", ok: { a => a.ready } },
+        Step { name: "connections", keys: "<Connections>", shot: "11-connections", ok: { a => a.tab == Tab.Connect } },
+        Step { name: "choices", keys: "<Click page>panes>left>connect>Calendar>head>change>", shot: "11b-choices", ok: { a => a.changing is .Some(_) } },
+        Step { name: "file", keys: "<Click page>panes>left>connect>Calendar>choices>Calendar file>", shot: "11c-file", ok: { a => a.works(.Calendar) } },
+        Step { name: "panel", keys: "<Panel>", panel: true, shot: "12-soon", ok: { a => a.panel } },
+        Step { name: "get ready", keys: "<Click body>next>words>ready>", panel: true, shot: "12b-ready", ok: { a => !a.prep.is_empty() } },
+        Step { name: "to the field", keys: "<Click body>capture>", panel: true, ok: { a => a.panel_box == PANEL_BOX } },
+        Step { name: "held", keys: "Call 212-555-0142", panel: true, shot: "13-held", ok: { a => a.draft == "Call 212-555-0142" } },
+    ]
+}
+
+/// Closes the window and waits for a click on the Dock icon, or for `open` on the app, which is the same event.
+pub fn dock() -> Vec<Step> {
+    [
+        Step { name: "open", keys: "", ok: { a => a.ready } },
+        Step { name: "window closed", keys: "<Cmd w>", ok: { a => !a.main } },
+        Step { name: "the Dock icon brings it back", keys: "", ok: { a => a.main && a.main_on } },
+    ]
+}

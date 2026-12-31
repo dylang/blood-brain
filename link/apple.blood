@@ -1,0 +1,317 @@
+/// EventKit. The calendar is only ever read: this file has no call that adds, changes or deletes an event, and the build refuses one.
+/// macOS has no read-only choice, so it asks for full access all the same.
+namespace blood_link
+
+/// Borrowed from the store or from the autorelease pool of the current job.
+@repr(transparent) @derive(Copy)
+pub struct Object { priv raw: u64 }
+
+const FULL_ACCESS: i64 = 3
+/// What NSDateComponents holds for a part that was not given.
+const NOT_GIVEN: i64 = std.i64.MAX
+const FETCH_NS: i64 = 20_000_000_000
+const TITLE: std.ffi.CStr = c"Blood Brain test reminder"
+
+shareable extern service Kit {
+    @objc_class("EKEventStore") fn store_class() -> Object
+    @objc("alloc") fn alloc(cls: Object) -> Object
+    @objc("init") fn init(obj: Object) -> Object
+    @objc("authorizationStatusForEntityType:") fn allowed(cls: Object, kind: u64) -> i64
+    @objc("requestFullAccessToEventsWithCompletion:") fn ask_events(store: Object, done: objc.ObjcBlock<fn(bool, Option<Object>) -> ()>)
+    @objc("requestFullAccessToRemindersWithCompletion:") fn ask_reminders(store: Object, done: objc.ObjcBlock<fn(bool, Option<Object>) -> ()>)
+    @objc_block("repeatable") fn answered(f: (bool, Option<Object>) -> ()) -> objc.ObjcBlock<fn(bool, Option<Object>) -> ()>
+
+    @objc("calendarsForEntityType:") fn lists(store: Object, kind: u64) -> Object
+    @objc("source") fn source(list: Object) -> Option<Object>
+    @objc("title") fn title(item: Object) -> Option<Object>
+    @objc("predicateForEventsWithStartDate:endDate:calendars:") fn between(store: Object, start: Object, end: Object, calendars: Option<Object>) -> Object
+    @objc("eventsMatchingPredicate:") fn matching(store: Object, predicate: Object) -> Option<Object>
+    @objc("startDate") fn starts(event: Object) -> Option<Object>
+    @objc("endDate") fn ends(event: Object) -> Option<Object>
+    @objc("isAllDay") fn all_day(event: Object) -> bool
+    @objc("status") fn state(event: Object) -> i64
+    @objc("attendees") fn guests(event: Object) -> Option<Object>
+    @objc("name") fn name(guest: Object) -> Option<Object>
+    @objc("participantStatus") fn reply(guest: Object) -> i64
+    @objc("participantType") fn sort(guest: Object) -> i64
+    @objc("isCurrentUser") fn me(guest: Object) -> bool
+
+    @objc_class("NSDate") fn dates() -> Object
+    @objc("dateWithTimeIntervalSince1970:") fn date(cls: Object, secs: f64) -> Object
+    @objc("timeIntervalSince1970") fn secs(date: Object) -> f64
+    @objc("count") fn count(array: Object) -> u64
+    @objc("objectAtIndex:") fn at(array: Object, i: u64) -> Object
+    @objc_class("NSArray") fn arrays() -> Object
+    @objc("arrayWithObject:") fn only(cls: Object, item: Object) -> Object
+
+    @objc_class("EKReminder") fn reminder_class() -> Object
+    @objc("reminderWithEventStore:") fn reminder(cls: Object, store: Object) -> Object
+    @objc("setTitle:") fn set_title(item: Object, title: Object)
+    @objc("setCalendar:") fn set_list(item: Object, list: Object)
+    @objc("saveReminder:commit:error:") fn save(store: Object, item: Object, commit: bool, error: Option<Object>) -> bool
+    @objc("removeReminder:commit:error:") fn remove(store: Object, item: Object, commit: bool, error: Option<Object>) -> bool
+    @objc("calendarItemIdentifier") fn identifier(item: Object) -> Object
+    @objc("calendarItemWithIdentifier:") fn find(store: Object, id: Object) -> Option<Object>
+
+    @objc("predicateForRemindersInCalendars:") fn in_lists(store: Object, lists: Object) -> Object
+    /// `done` is a block, handed over as a plain object, because a worker may not make one.
+    @objc("fetchRemindersMatchingPredicate:completion:") fn fetch(store: Object, predicate: Object, done: Object) -> Option<Object>
+    @objc_block("repeatable") fn fetched(f: (Option<Object>) -> ()) -> objc.ObjcBlock<fn(Option<Object>) -> ()>
+    @objc("self") fn block_object(b: objc.ObjcBlock<fn(Option<Object>) -> ()>) -> Object
+    @objc_class("NSMutableArray") fn boxes() -> Object
+    @objc("setArray:") fn fill(box: Object, items: Object)
+    @objc_class("NSLock") fn locks() -> Object
+    @objc("lock") fn lock(l: Object)
+    @objc("unlock") fn unlock(l: Object)
+    fn sign(n: i64) -> Object = "dispatch_semaphore_create"
+    fn wait(sign: Object, until: u64) -> i64 = "dispatch_semaphore_wait"
+    fn raise(sign: Object) -> i64 = "dispatch_semaphore_signal"
+    fn after(from: u64, ns: i64) -> u64 = "dispatch_time"
+
+    @objc("calendar") fn list_of(item: Object) -> Option<Object>
+    @objc("calendarIdentifier") fn list_id(list: Object) -> Option<Object>
+    @objc("notes") fn notes(item: Object) -> Option<Object>
+    @objc("setNotes:") fn set_notes(item: Object, text: Object)
+    @objc("isCompleted") fn completed(item: Object) -> bool
+    @objc("setCompleted:") fn set_completed(item: Object, done: bool)
+    @objc("lastModifiedDate") fn changed(item: Object) -> Option<Object>
+    @objc("dueDateComponents") fn due(item: Object) -> Option<Object>
+    @objc("setDueDateComponents:") fn set_due(item: Object, parts: Option<Object>)
+    @objc_class("NSDateComponents") fn date_parts() -> Object
+    @objc("year") fn year(parts: Object) -> i64
+    @objc("month") fn month(parts: Object) -> i64
+    @objc("day") fn day(parts: Object) -> i64
+    @objc("hour") fn hour(parts: Object) -> i64
+    @objc("minute") fn minute(parts: Object) -> i64
+    @objc("setYear:") fn set_year(parts: Object, n: i64)
+    @objc("setMonth:") fn set_month(parts: Object, n: i64)
+    @objc("setDay:") fn set_day(parts: Object, n: i64)
+    @objc("setHour:") fn set_hour(parts: Object, n: i64)
+    @objc("setMinute:") fn set_minute(parts: Object, n: i64)
+
+    @objc_class("NSString") fn strings() -> Object
+    @objc("stringWithUTF8String:") fn string(cls: Object, text: std.ffi.CStr) -> Object
+    @objc("UTF8String") fn utf8(text: Object) -> std.ffi.CStr
+    fn release(obj: Object) = "objc_release"
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(pool: u64) = "objc_autoreleasePoolPop"
+}
+
+priv fn kind_of(thing: Thing) -> u64 { if thing == Thing.Events { 0 } else { 1 } }
+
+/// Shows the macOS question, if it was never answered. It returns at once, and `Mac.access` tells when there is an answer.
+/// Blood 0.0.25 refuses Objective-C callback blocks on a worker, so this runs on the main thread, and only after a press on Test.
+/// The store must outlive the question, so this one is kept until the app quits.
+pub fn ask_access(thing: Thing) needs { Kit, objc.BlockRuntime } {
+    let store = Kit.init(Kit.alloc(Kit.store_class()))
+    let done = Kit.answered() { _granted, _error => {} }
+    defer objc.block_release(move done)
+    if thing == Thing.Events { Kit.ask_events(store, done) } else { Kit.ask_reminders(store, done) }
+}
+
+/// Where Apple puts a list of reminders. It only answers through a block, on a thread of its own, and a worker may not make a block.
+/// So the main thread makes one, once, and the worker lends it out for each read.
+@derive(Copy)
+pub struct Tray { found: Object, guard: Object, sign: Object, reply: Object }
+
+/// Call on the main thread and keep the block for as long as the app runs. It is part of the tray.
+pub fn open_tray() -> (Tray, objc.ObjcBlock<fn(Option<Object>) -> ()>) needs { Kit } {
+    let found = Kit.init(Kit.alloc(Kit.boxes()))
+    let guard = Kit.init(Kit.alloc(Kit.locks()))
+    let sign = Kit.sign(0)
+    let block = Kit.fetched() { items => {
+        Kit.lock(guard)
+        Kit.fill(found, if items is .Some(all) { all } else { Kit.init(Kit.alloc(Kit.boxes())) })
+        Kit.unlock(guard)
+        let _ = Kit.raise(sign)
+    } }
+    (Tray { found, guard, sign, reply: Kit.block_object(block) }, block)
+}
+
+/// Runs on a worker. Every call opens its own store, so it never shows an old answer.
+pub layer AppleMac(tray: Tray): Mac needs { Kit } {
+    fn access(thing: Thing) -> Access {
+        let n = Kit.allowed(Kit.store_class(), kind_of(thing))
+        if n == FULL_ACCESS { .Full } else if n == 0 { .NotAsked } else { .Refused }
+    }
+
+    fn account(thing: Thing) -> str fails { Why } {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let store = Kit.init(Kit.alloc(Kit.store_class()))
+        defer Kit.release(store)
+        let .Some(list) = sample_list(store, thing) else { fail Why.NoSample }
+        if Kit.source(list) is .Some(s) { words(Kit.title(s)) } else { "" }
+    }
+
+    fn events(from: i64, to: i64) -> Vec<brain.Event> fails { Why } {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let store = Kit.init(Kit.alloc(Kit.store_class()))
+        defer Kit.release(store)
+        let .Some(list) = sample_list(store, .Events) else { fail Why.NoSample }
+        let when = Kit.between(store, Kit.date(Kit.dates(), from.to_f64() / 1000.0), Kit.date(Kit.dates(), to.to_f64() / 1000.0), .Some(Kit.only(Kit.arrays(), list)))
+        let out: Vec<brain.Event> = []
+        let .Some(found) = Kit.matching(store, when) else { return out }
+        for i in 0..Kit.count(found) { if read_event(Kit.at(found, i)) is .Some(e) { out.push(e) } }
+        out
+    }
+
+    fn round_trip() fails { Why } {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let store = Kit.init(Kit.alloc(Kit.store_class()))
+        defer Kit.release(store)
+        let .Some(list) = sample_list(store, .Reminders) else { fail Why.NoSample }
+        let item = Kit.reminder(Kit.reminder_class(), store)
+        Kit.set_title(item, Kit.string(Kit.strings(), TITLE))
+        Kit.set_list(item, list)
+        if !Kit.save(store, item, true, .None) { fail Why.Refused }
+        let id = Kit.identifier(item)
+        let found = Kit.find(store, id) is .Some(_)
+        // Removed even if it was not found, so nothing is left behind.
+        if !Kit.remove(store, item, true, .None) || !found || Kit.find(store, id) is .Some(_) { fail Why.Refused }
+    }
+
+    fn reminders(zone: brain.Zone) -> (str, Vec<brain.Remote>) fails { Why } {
+        if Kit.allowed(Kit.store_class(), kind_of(.Reminders)) != FULL_ACCESS { fail Why.PermissionOff }
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let store = Kit.init(Kit.alloc(Kit.store_class()))
+        let .Some(list) = sample_list(store, .Reminders) else { Kit.release(store); fail Why.NoSample }
+        let out: Vec<brain.Remote> = []
+        for item in fetch_all(tray, store, list)? {
+            let r = read_reminder(item, zone)
+            if r.fields.title != (TITLE.to_str() ?? "") { out.push(r) }
+        }
+        let id = words(Kit.list_id(list))
+        Kit.release(store)
+        (id, out)
+    }
+
+    fn push(all: Vec<brain.Push>, zone: brain.Zone) -> Vec<str> fails { Why } {
+        if Kit.allowed(Kit.store_class(), kind_of(.Reminders)) != FULL_ACCESS { fail Why.PermissionOff }
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let store = Kit.init(Kit.alloc(Kit.store_class()))
+        let .Some(list) = sample_list(store, .Reminders) else { Kit.release(store); fail Why.NoSample }
+        // Read again, so nothing is based on an old copy, and an item that already has a reminder does not get a second one.
+        let items = fetch_all(tray, store, list)?
+        let known: Vec<brain.Remote> = []
+        for item in items { known.push(read_reminder(item, zone)) }
+        let out: Vec<str> = []
+        for p in all {
+            let at: Option<u64> = .None
+            for i in 0..known.len() { if known[i].id == p.id { at = .Some(i) } }
+            if at is .None && !p.key.is_empty() { for i in 0..known.len() { if known[i].key == p.key && known[i].id.is_empty() { at = .Some(i) } } }
+            let ok = match p.want {
+                .Remove => if at is .Some(i) { if p.seen is .Some(f) && known[i].fields == f { Kit.remove(store, items[i], true, .None) } else { false } } else { true },
+                .Put(f) => if at is .Some(i) {
+                    if p.seen is .Some(was) && known[i].fields != was { false } else { write_reminder(items[i], p.id, f, zone); Kit.save(store, items[i], true, .None) }
+                } else if p.seen is .Some(_) { false } else {
+                    let item = Kit.reminder(Kit.reminder_class(), store)
+                    Kit.set_list(item, list)
+                    write_reminder(item, p.id, f, zone)
+                    Kit.save(store, item, true, .None)
+                },
+            }
+            if ok { out.push(p.id.clone()) }
+        }
+        Kit.release(store)
+        out
+    }
+}
+
+/// The reminders in one list. The store is kept if there was no answer, because a late one still needs it.
+priv fn fetch_all(tray: Tray, store: Object, list: Object) -> Vec<Object> needs { Kit } fails { Why } {
+    // An answer that came too late for the last read.
+    while Kit.wait(tray.sign, 0) == 0 {}
+    let _ = Kit.fetch(store, Kit.in_lists(store, Kit.only(Kit.arrays(), list)), tray.reply)
+    if Kit.wait(tray.sign, Kit.after(0, FETCH_NS)) != 0 { fail Why.TimedOut }
+    Kit.lock(tray.guard)
+    let out: Vec<Object> = []
+    for i in 0..Kit.count(tray.found) { out.push(Kit.at(tray.found, i)) }
+    Kit.unlock(tray.guard)
+    out
+}
+
+priv fn read_reminder(item: Object, zone: brain.Zone) -> brain.Remote needs { Kit } {
+    let at: i64 = if Kit.changed(item) is .Some(d) { (Kit.secs(d) * 1000.0).to_i64() } else { 0 }
+    brain.Remote { key: words(.Some(Kit.identifier(item))), id: brain.id_in(words(Kit.notes(item))), changed_at: at
+        fields: brain.Fields { title: words(Kit.title(item)), done: Kit.completed(item), due: if Kit.due(item) is .Some(p) { read_due(p, zone) } else { .None } } }
+}
+
+priv fn read_due(p: Object, zone: brain.Zone) -> Option<brain.When> needs { Kit } {
+    let (y, m, d, h, min) = (Kit.year(p), Kit.month(p), Kit.day(p), Kit.hour(p), Kit.minute(p))
+    if y == NOT_GIVEN || m == NOT_GIVEN || d == NOT_GIVEN { return .None }
+    let date = std.time.parse_date("${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)}") ?? return .None
+    if h == NOT_GIVEN { return .Some(brain.day_when(date, zone)) }
+    .Some(brain.When { at: zone.ms(brain.at_time(date, h.to_u64(), if min == NOT_GIVEN { 0 } else { min.to_u64() })), has_time: true })
+}
+
+priv fn pad(n: i64, len: u64) -> str { let s = "$n"; while s.len() < len { s = "0$s" }; s }
+
+/// Changes a reminder that is not saved yet.
+priv fn write_reminder(item: Object, id: str, f: brain.Fields, zone: brain.Zone) needs { Kit } {
+    Kit.set_title(item, text(brain.one_title(f.title)))
+    Kit.set_notes(item, text(brain.note_with(words(Kit.notes(item)), id)))
+    if Kit.completed(item) != f.done { Kit.set_completed(item, f.done) }
+    let was: Option<brain.When> = if Kit.due(item) is .Some(p) { read_due(p, zone) } else { .None }
+    if was == f.due { return }
+    let .Some(w) = f.due else { Kit.set_due(item, .None); return }
+    let t = zone.local(w.at)
+    let parts = Kit.init(Kit.alloc(Kit.date_parts()))
+    defer Kit.release(parts)
+    Kit.set_year(parts, t.date.year.to_i64())
+    Kit.set_month(parts, t.date.month.to_u64().to_i64())
+    Kit.set_day(parts, t.date.day.to_u64().to_i64())
+    if w.has_time { Kit.set_hour(parts, t.time.hour.to_i64()); Kit.set_minute(parts, t.time.minute.to_i64()) }
+    Kit.set_due(item, .Some(parts))
+}
+
+/// Released by the pool of the current job. A zero ends the text early, so it is left out.
+priv fn text(s: str) -> Object needs { Kit } {
+    provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_str(s.replace("\u{0}", ""))? } catch { std.Malformed { .. } => c"" }
+        Kit.string(Kit.strings(), c)
+    }
+}
+
+/// The calendar or list a person made for testing. Real ones are never read or written.
+priv fn sample_list(store: Object, thing: Thing) -> Option<Object> needs { Kit } {
+    let all = Kit.lists(store, kind_of(thing))
+    for i in 0..Kit.count(all) { let list = Kit.at(all, i); if words(Kit.title(list)) == SAMPLE { return .Some(list) } }
+    .None
+}
+
+priv fn read_event(e: Object) -> Option<brain.Event> needs { Kit } {
+    let from = Kit.starts(e) ?? return .None
+    let to = Kit.ends(e) ?? return .None
+    // 3 is called off.
+    if Kit.state(e) == 3 { return .None }
+    let start_at = (Kit.secs(from) * 1000.0).to_i64()
+    let guests: Vec<str> = []
+    let people: u64 = 0
+    let reply = brain.Reply.Accepted
+    if Kit.guests(e) is .Some(all) {
+        for i in 0..Kit.count(all) {
+            let g = Kit.at(all, i)
+            // 2 is a room and 3 is equipment.
+            let sort = Kit.sort(g)
+            if sort == 2 || sort == 3 { continue }
+            people += 1
+            let said = Kit.reply(g)
+            if Kit.me(g) { reply = if said == 3 { .Declined } else if said == 4 { .Tentative } else if said == 2 { .Accepted } else { .NoAnswer }; continue }
+            let name = words(Kit.name(g))
+            if !name.is_empty() { guests.push(name) }
+        }
+    }
+    let title = words(Kit.title(e))
+    .Some(brain.Event { id: brain.event_id(words(.Some(Kit.identifier(e))), start_at), title: if title.is_empty() { "No title" } else { title }, start_at, end_at: (Kit.secs(to) * 1000.0).to_i64(), all_day: Kit.all_day(e), reply, people, guests })
+}
+
+/// A copy, so nothing keeps Apple's text.
+priv fn words(text: Option<Object>) -> str needs { Kit } {
+    let t = text ?? return ""
+    (Kit.utf8(t).to_str() ?? "").clone()
+}

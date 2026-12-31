@@ -1,0 +1,284 @@
+/// The log is the source of truth. Everything else is replayed from it by `State.apply`.
+namespace brain
+
+/// What Reminders last held for an item. A sync writes it twice: before the push with `pending`, and after without.
+/// The first one also applies the merged result to the item. One entry does both, because a stop between two loses changes.
+@derive(std.Json, Eq)
+pub struct Base {
+    pub id: str
+    /// The copy that was read. None if the item was not there yet.
+    pub last: Option<Fields> = .None
+    /// What is being pushed. If the app stops before the push is confirmed, this says what may have landed.
+    pub pending: Option<Fields> = .None
+    /// The item when this was decided. A field that changed here since then is left alone.
+    pub was: Option<Fields> = .None
+    pub at: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct SetDone { pub id: str, pub done: bool, pub at: i64 }
+@derive(std.Json, Eq)
+pub struct SetToday { pub id: str, pub day: Option<str> = .None }
+@derive(std.Json, Eq)
+pub struct SetArchived { pub id: str, pub archived: bool }
+@derive(std.Json, Eq)
+pub struct LinkTag { pub id: str, pub tag: Tag }
+/// The outcome only. The suggested words come from meeting notes, so they stay out of the log.
+@derive(std.Json, Eq)
+pub struct Resolve { pub id: str, pub kept: bool }
+/// `start_at` is local midnight at the start of `day`.
+@derive(std.Json, Eq)
+pub struct Rolled { pub day: str, pub start_at: i64 }
+/// A title that lost a merge. Kept so nothing typed is ever gone.
+@derive(std.Json, Eq)
+pub struct LostTitle { pub id: str, pub text: str }
+
+@derive(Eq)
+pub enum Change {
+    ItemUpsert(Item), ItemDone(SetDone), ItemToday(SetToday), ItemArchived(SetArchived), TagLink(LinkTag),
+    EntityUpsert(Entity), MeetingNotes(Meeting), SuggestionResolve(Resolve), DayRolled(Rolled),
+    SyncBase(Base), TitleLost(LostTitle),
+}
+
+/// Sorts by time, then counter, then device: `1798472520000-0000-mac`.
+@derive(Eq)
+pub struct Entry { pub hlc: str, pub change: Change }
+
+@derive(std.Json)
+struct Line {
+    v: u64
+    hlc: str
+    op: str
+    @std.Json(raw: true)
+    body: str
+}
+
+/// A complete line that cannot be used. The app reports it by line number and never by its text.
+@derive(Copy, Eq, Show)
+pub enum BadLine { NotJson, NewerVersion, UnknownOp, BadBody, BadClock }
+
+pub fn write_line(e: Entry) -> str {
+    let (op, body) = match e.change {
+        .ItemUpsert(x) => ("item.upsert", std.json.encode(x)),
+        .ItemDone(x) => ("item.done", std.json.encode(x)),
+        .ItemToday(x) => ("item.today", std.json.encode(x)),
+        .ItemArchived(x) => ("item.archived", std.json.encode(x)),
+        .TagLink(x) => ("tag.link", std.json.encode(x)),
+        .EntityUpsert(x) => ("entity.upsert", std.json.encode(x)),
+        .MeetingNotes(x) => ("meeting.notes", std.json.encode(x)),
+        .SuggestionResolve(x) => ("suggestion.resolve", std.json.encode(x)),
+        .DayRolled(x) => ("day.rolled", std.json.encode(x)),
+        .SyncBase(x) => ("sync.base", std.json.encode(x)),
+        .TitleLost(x) => ("item.title_lost", std.json.encode(x)),
+    }
+    std.json.encode(Line { v: 1, hlc: e.hlc.clone(), op, body })
+}
+
+pub fn read_line(text: str) -> Result<Entry, BadLine> {
+    let line = try { std.json.decode<Line>(text)? } catch { std.json.Bad { .. } => return .Err(.NotJson) }
+    if line.v != 1 { return .Err(.NewerVersion) }
+    if !is_clock(line.hlc) { return .Err(.BadClock) }
+    let change = try { read_change(line.op, line.body)? } catch { std.json.Bad { .. } => return .Err(.BadBody) }
+    match move change {
+        .Some(c) => .Ok(Entry { hlc: line.hlc.clone(), change: c }),
+        .None => .Err(.UnknownOp),
+    }
+}
+
+priv fn read_change(op: str, body: str) -> Option<Change> fails { std.json.Bad } {
+    if op == "item.upsert" { return .Some(.ItemUpsert(std.json.decode<Item>(body)?)) }
+    if op == "item.done" { return .Some(.ItemDone(std.json.decode<SetDone>(body)?)) }
+    if op == "item.today" { return .Some(.ItemToday(std.json.decode<SetToday>(body)?)) }
+    if op == "item.archived" { return .Some(.ItemArchived(std.json.decode<SetArchived>(body)?)) }
+    if op == "tag.link" { return .Some(.TagLink(std.json.decode<LinkTag>(body)?)) }
+    if op == "entity.upsert" { return .Some(.EntityUpsert(std.json.decode<Entity>(body)?)) }
+    if op == "meeting.notes" { return .Some(.MeetingNotes(std.json.decode<Meeting>(body)?)) }
+    if op == "suggestion.resolve" { return .Some(.SuggestionResolve(std.json.decode<Resolve>(body)?)) }
+    if op == "day.rolled" { return .Some(.DayRolled(std.json.decode<Rolled>(body)?)) }
+    if op == "sync.base" { return .Some(.SyncBase(std.json.decode<Base>(body)?)) }
+    if op == "item.title_lost" { return .Some(.TitleLost(std.json.decode<LostTitle>(body)?)) }
+    .None
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// The clock value after `last`. If the Mac's clock went backwards, the counter rises instead.
+pub fn next_clock(last: str, now_ms: i64, device: str) -> str {
+    let ms = now_ms.to_u64()
+    let count: u64 = 0
+    if is_clock(last) {
+        let last_ms = std.num.parse_u64(last[0..13]) ?? 0
+        if last_ms >= ms {
+            ms = last_ms
+            count = hex_value(last[14..18]) + 1
+            if count > 0xffff { ms += 1; count = 0 }
+        }
+    }
+    let out = ""
+    std.text.push_u64_pad_start(mut out, ms, 13, std.text.Char('0'))
+    out.push("-")
+    for i in 0..4 {
+        let d = (count >> (12 - i * 4)) & 15
+        out.push(HEX[d..d + 1])
+    }
+    out.push("-")
+    out.push(device)
+    out
+}
+
+pub fn is_clock(s: str) -> bool {
+    if s.len() < 20 { return false }
+    let at: u64 = 0
+    for c: u32 in s.chars() {
+        if c > 127 { return false }
+        let ok = if at < 13 { c >= '0' && c <= '9' }
+            else if at == 13 || at == 18 { c == '-' }
+            else if at < 18 { HEX.contains(std.text.from_scalar(c)) }
+            else { is_word_char(c) }
+        if !ok { return false }
+        at += 1
+    }
+    true
+}
+
+/// The time part, or 0 if it is not a clock value.
+pub fn clock_ms(s: str) -> i64 { if is_clock(s) { std.num.parse_i64(s[0..13]) ?? 0 } else { 0 } }
+
+priv fn hex_value(s: str) -> u64 {
+    let n: u64 = 0
+    for c: u32 in s.chars() { n = n * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u64() }
+    n
+}
+
+/// Everything the app knows. Two states built from the same entries are equal.
+@derive(Eq)
+pub struct State {
+    pub items: Map<str, Item>
+    /// Keyed by `entity_key`, because a person and a project may share a slug.
+    pub entities: Map<str, Entity>
+    pub meetings: Map<str, Meeting>
+    /// Meeting ID to file name, without the ending.
+    pub meeting_files: Map<str, str>
+    pub bases: Map<str, Base>
+    pub resolved: Map<str, bool>
+    /// When an item's words last changed here. Without an entry they are as first saved.
+    pub named_at: Map<str, i64>
+    /// The last day that was rolled over to. Empty before the first one.
+    pub rolled_to: str
+    pub last: str
+    pub count: u64
+}
+
+pub fn State.new() -> State {
+    State { items: Map.new(), entities: Map.new(), meetings: Map.new(), meeting_files: Map.new(), bases: Map.new(), resolved: Map.new(), named_at: Map.new(), rolled_to: "", last: "", count: 0 }
+}
+
+pub fn entity_key(t: Tag) -> str { "${kind_name(t.kind)}/${t.slug}" }
+pub fn kind_name(k: TagKind) -> str { match k { .Person => "person", .Project => "project", .Meeting => "meeting" } }
+
+/// What an entry changed, so the index only rewrites those rows.
+@derive(Eq)
+pub enum Touched { Nothing, Items(Vec<str>), Entity(str), Meeting(str) }
+
+/// Entries must arrive in `hlc` order. Changes to unknown items are ignored, so replay never fails.
+pub fn State.apply(mut s: State, e: Entry) -> Touched {
+    s.count += 1
+    if e.hlc > s.last { s.last = e.hlc.clone() }
+    match e.change {
+        .ItemUpsert(x) => {
+            let item = x.clone()
+            if s.items.lookup(x.id) is .Some(old) {
+                if old.clean_text != x.clean_text { s.named_at.insert(x.id.clone(), clock_ms(e.hlc)) }
+                // Status, Today and what was first typed have their own entries, so an edit cannot undo them.
+                item.raw_text = old.raw_text.clone()
+                item.source = old.source
+                item.created_at = old.created_at
+                item.created_day = old.created_day.clone()
+                item.status = old.status
+                item.done_at = old.done_at
+                item.today_date = old.today_date.clone()
+                item.rolled_days = old.rolled_days
+            }
+            put(mut s, item)
+        },
+        .ItemDone(x) => {
+            let .Some(item) = s.items.lookup(x.id) else { return .Nothing }
+            if item.status == Status.Archived || (item.status == Status.Done) == x.done { return .Nothing }
+            item.status = if x.done { .Done } else { .Open }
+            item.done_at = if x.done { .Some(x.at) } else { .None }
+            put(mut s, item)
+        },
+        .ItemToday(x) => {
+            let .Some(item) = s.items.lookup(x.id) else { return .Nothing }
+            if item.today_date == x.day { return .Nothing }
+            item.today_date = x.day.clone()
+            item.rolled_days = 0
+            put(mut s, item)
+        },
+        .ItemArchived(x) => {
+            let .Some(item) = s.items.lookup(x.id) else { return .Nothing }
+            item.status = if x.archived { .Archived } else if item.done_at is .Some(_) { .Done } else { .Open }
+            put(mut s, item)
+        },
+        .TagLink(x) => {
+            let .Some(item) = s.items.lookup(x.id) else { return .Nothing }
+            if item.tags.contains(x.tag) { return .Nothing }
+            item.tags.push(x.tag.clone())
+            put(mut s, item)
+        },
+        .EntityUpsert(x) => {
+            let key = entity_key(Tag { kind: x.kind, slug: x.slug.clone() })
+            s.entities.insert(key.clone(), x.clone())
+            .Entity(key)
+        },
+        .MeetingNotes(x) => {
+            if !s.meeting_files.contains(x.id) { s.meeting_files.insert(x.id.clone(), new_meeting_file(s, x)) }
+            s.meetings.insert(x.id.clone(), x.clone())
+            .Meeting(x.id.clone())
+        },
+        .SuggestionResolve(x) => {
+            s.resolved.insert(x.id.clone(), x.kept)
+            .Nothing
+        },
+        .SyncBase(x) => {
+            if x.last is .None && x.pending is .None { let _ = s.bases.remove(x.id); return .Nothing }
+            s.bases.insert(x.id.clone(), x.clone())
+            let .Some(p) = x.pending.clone() else { return .Nothing }
+            let .Some(item) = s.items.lookup(x.id) else { return .Nothing }
+            if x.was is .Some(w) {
+                let now = item.fields()
+                if now.title != w.title { p.title = now.title.clone() }
+                if now.done != w.done { p.done = now.done }
+                if now.due != w.due { p.due = now.due }
+            }
+            if item.status == Status.Archived || item.fields() == p { return .Nothing }
+            if (item.status == Status.Done) != p.done { item.done_at = if p.done { .Some(x.at) } else { .None } }
+            item.status = if p.done { .Done } else { .Open }
+            item.clean_text = p.title
+            item.due_has_time = if p.due is .Some(w) { w.has_time } else { false }
+            item.due_at = if p.due is .Some(w) { .Some(w.at) } else { .None }
+            put(mut s, item)
+        },
+        .TitleLost(_) => .Nothing,
+        .DayRolled(x) => roll(mut s, x),
+    }
+}
+
+priv fn put(mut s: State, move item: Item) -> Touched {
+    let id = item.id.clone()
+    s.items.insert(id.clone(), item)
+    .Items([id])
+}
+
+/// Sorts and replays. Order in the files does not matter, and an entry seen twice counts once.
+pub fn State.replay(move entries: Vec<Entry>) -> State {
+    entries.sort_by { a, b => a.hlc.cmp(b.hlc) }
+    let s = State.new()
+    let seen = ""
+    for e in entries {
+        if e.hlc == seen { continue }
+        seen = e.hlc.clone()
+        let _ = s.apply(e)
+    }
+    s
+}

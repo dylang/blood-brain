@@ -1,0 +1,410 @@
+/// Rows of notes, the inline editor, the menu and the capture field: the parts shared by several screens.
+namespace blood_brain
+
+/// Text with its links. A link is its own line, so clicking it never starts an edit.
+pub fn linked_text(mut v: ui.View<Msg>, key: str, text: str, st: ui.Style, move click: Option<Msg>, grip: Option<Grip> = .None) {
+    v.col(key, ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+        let n: u64 = 0
+        for s in brain.spans(text) {
+            n += 1
+            if s.url is .Some(url) {
+                v.text("l$n", s.text, v.style(ui.Style { color: .Some(rose()), hover_color: .Some(paper()), font: st.font }))
+                v.on_click(.Link(url.clone()))
+                continue
+            }
+            let part = if n > 1 { std.text.trim_start(s.text) } else { s.text }
+            let shown = std.text.trim_end(part)
+            if shown.is_empty() { continue }
+            v.text_box("t$n", shown, .Fill, .Hug, v.style(st))
+            if click is .Some(m) { v.on_click(m.clone()) }
+            if grip is .Some(g) { v.on_drag { e => g.drag(e) } }
+        }
+    }
+}
+
+/// What a row of Stream needs to be dragged to the other list.
+pub struct Grip { pub id: str, pub side: Side, pub lists: (ui.Rect, ui.Rect), pub moving: bool }
+
+/// A press that does not move edits the row. One that ends over the other list switches it.
+priv fn Grip.drag(g: Grip, e: ui.DragEvent) -> Option<Msg> {
+    let far = std.f32.abs(e.x - e.start_x) + std.f32.abs(e.y - e.start_y) > 5.0
+    let (other, r) = if g.side == Side.Know { (Side.Owe, g.lists.1) } else { (Side.Know, g.lists.0) }
+    let over = e.x >= r.x && e.x <= r.right() && e.y >= r.y && e.y <= r.bottom()
+    match e.kind {
+        .Move => if far { .Some(.Carry(Carry { id: g.id.clone(), x: e.x, y: e.y, over: if over { .Some(other) } else { .None } })) } else if g.moving { .Some(.DragOff) } else { .None }
+        .End => if !far { .Some(.Edit(Pick { side: g.side, id: g.id.clone() })) } else if over { .Some(.Switch(g.id.clone())) } else { .Some(.DragOff) }
+        .Cancel => .Some(.DragOff)
+        _ => .None
+    }
+}
+
+/// The row being dragged, beside the pointer.
+pub fn carry_over(mut v: ui.View<Msg>, a: App) {
+    let .Some(c) = a.carry.clone() else { return }
+    let .Some(x) = a.item(c.id) else { return }
+    let left = std.num.clamp(c.x + 12.0, 8.0, std.num.max(v.width() - 288.0, 8.0))
+    let top = std.num.clamp(c.y + 8.0, 8.0, std.num.max(v.height() - 40.0, 8.0))
+    v.col("carry", ui.Box { h: .Fill, pad: ui.Insets { left, top }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(280.0), style: v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true, radius: 9.0, pad: ui.Insets.xy(11.0, 7.0), bg: .Some(ui.Color.from_rgb(0x4A1D29, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xA83A4C, 1.0)), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.4 }) }) { mut v =>
+            marked(mut v, "t", x.clean_text, "", ink(13.0, ui.FACE_REGULAR, paper()), 256.0)
+        }
+    }
+}
+
+/// Reminders whose time has come, until they are answered.
+pub fn ring_rows(mut v: ui.View<Msg>, a: App) {
+    for x in a.ringing() {
+        v.row("ring ${x.id}", ui.Box { gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), bg: .Some(ui.Color.from_rgb(0x4A1D29, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xA83A4C, 1.0)) }) }) { mut v =>
+            v.system_symbol("bell", "bell.fill", 18.0, 13.0, 1, .Color { color: amber() })
+            v.text_box("t", brain.excerpt(x.clean_text, ""), .Fill, .Hug, v.style(ink(14.0, ui.FACE_MEDIUM, paper())))
+            v.describe_live_polite()
+            text_button(mut v, "open", "Open", "", false, .Person("note/${x.id}"))
+            text_button(mut v, "later", "In 10 min", "", false, .RingLater(x.id.clone()))
+            if x.kind == brain.Kind.Action { text_button(mut v, "done", "Done", "", false, .RingDone(x.id.clone())) }
+            icon_button(mut v, "x", "xmark", "Dismiss this reminder", quiet(), .RingOff(x.id.clone()))
+        }
+    }
+}
+
+/// One line of text with the typed part highlighted, cut to fit. Blood would wrap each part on its own.
+pub fn marked(mut v: ui.View<Msg>, key: str, text: str, q: str, st: ui.Style, room: f32) {
+    let parts: Vec<(str, bool)> = []
+    for m in brain.marks(text.replace("\n", " "), q) {
+        let n = parts.len()
+        if n > 0 && parts[n - 1].1 == m.on { parts[n - 1].0.push(m.text) } else { parts.push((m.text.clone(), m.on)) }
+    }
+    v.row(key, ui.Box { w: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let left = room
+        for i in 0..parts.len() {
+            let (part, on) = parts[i].clone()
+            let wide = v.measure_text(part, st.font)
+            let spare = if i + 1 < parts.len() { v.measure_text("…", st.font) } else { 0.0 }
+            let cut = wide + spare > left
+            if cut { part = fitted(mut v, "$part…", st.font, left); wide = left }
+            let s = if on { ui.Style { bg: .Some(ui.Color.from_rgb(0x6A2230, 1.0)), radius: 3.0, color: .Some(paper()), font: st.font } } else { st }
+            v.text("m$i", part, v.style(s))
+            left -= wide
+            if cut { break }
+        }
+    }
+}
+
+/// As much of a text as fits, ending in `…`.
+priv fn fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let out = ""
+    for c: u32 in text.chars() {
+        let next = out.clone()
+        std.text.push_scalar(mut next, c)
+        if v.measure_text("$next…", font) > room { break }
+        out = next
+    }
+    "${std.text.trim_end(out)}…"
+}
+
+pub fn check_box(mut v: ui.View<Msg>, x: brain.Item) {
+    let on = x.status == brain.Status.Done
+    let full = v.spring("check ${x.id}", if on { 1.0 } else { 0.0 }, motion.POP)
+    let st = v.style(ui.Style { radius: 6.0, border_w: 1.5, border: .Some(if on { red() } else { light(0.55) }), bg: .Some(button_red().with_alpha(std.num.clamp(full, 0.0, 1.0))), hover_border: .Some(paper()) })
+    v.stack("box", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        if on { v.system_symbol("tick", "checkmark", 20.0, 11.0, 2, .Color { color: paper() }) }
+    }
+    v.on_click(.Check(x.id.clone()))
+    v.describe_switch(on)
+    v.describe_click_label("Done: ${x.clean_text}")
+}
+
+pub fn carried(mut v: ui.View<Msg>, x: brain.Item) {
+    if x.rolled_days == 0 || x.status != brain.Status.Open { return }
+    v.row("carried", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+        v.system_symbol("again", "arrow.clockwise", 14.0, 11.0, 1, .Color { color: amber() })
+        v.text("days", "${x.rolled_days}d", v.style(ink(13.0, ui.FACE_REGULAR, amber())))
+    }
+}
+
+@derive(Copy)
+pub struct RowKind { pub side: Side, pub tags: bool = false, pub from: bool = false, pub due: bool = true, pub pin: bool = false, pub time: bool = false, pub room: f32 }
+
+/// The outside of a row: picked, hovered, and with a right-click menu.
+pub fn row_style(a: App, side: Side, id: str) -> ui.Style {
+    let on = if a.pick is .Some(p) { p.side == side && p.id == id } else { false }
+    ui.Style { radius: 10.0, pad: ui.Insets.xy(8.0, 7.0), bg: if on { .Some(ui.Color.from_rgb(0x3A1A24, 1.0)) } else { .None }, hover_bg: .Some(if on { ui.Color.from_rgb(0x3A1A24, 1.0) } else { light(0.05) })
+        border_w: 1.0, border: .Some(if on { ui.Color.from_rgb(0xA83A4C, 1.0) } else { ui.Color.clear() }) }
+}
+
+/// Attach right after a row closes.
+pub fn row_menu(mut v: ui.View<Msg>, side: Side, id: str) {
+    v.on_input { move e =>
+        if e.kind is .Down { button, .. } && button == ui.Button.Right { .Send(.Menu { pick: Pick { side, id: id.clone() }, x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass }
+    }
+}
+
+pub fn item_row(mut v: ui.View<Msg>, a: App, x: brain.Item, o: RowKind) {
+    if editing(a, o.side, x.id) { editor(mut v, a, x.id, o.room); return }
+    let pick = Pick { side: o.side, id: x.id.clone() }
+    let st = row_style(a, o.side, x.id)
+    st.fade_enter = true
+    st.fade_exit = true
+    let moving = if a.carry is .Some(c) { c.id == x.id } else { false }
+    if moving { st.opacity = 0.45 }
+    let grip: Option<Grip> = if a.tab == Tab.Stream && (o.side == Side.Know || o.side == Side.Owe) { .Some(Grip { id: x.id.clone(), side: o.side, lists: a.lists_at, moving }) } else { .None }
+    v.row(x.id, ui.Box { gap: 10.0, style: v.style(st) }) { mut v =>
+        if grip is .Some(g) { v.on_drag { e => g.drag(e) } }
+        if x.kind == brain.Kind.Action { check_box(mut v, x) } else { v.system_symbol("fact", "lightbulb", 20.0, 14.0, 0, .Color { color: quiet() }) }
+        v.col("body", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            let ink_now = if x.status == brain.Status.Done { quiet() } else { paper() }
+            linked_text(mut v, "text", x.clean_text, ink(14.0, ui.FACE_REGULAR, ink_now), .Some(.Edit(pick.clone())), grip)
+            if x.remind_at is .Some(at) && x.status == brain.Status.Open {
+                v.row("bell", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.system_symbol("b", "bell", 14.0, 11.0, 1, .Color { color: amber() })
+                    v.text("t", brain.due_text(at, true, a.day(), a.zone), v.style(ink(13.0, ui.FACE_REGULAR, amber())))
+                }
+                v.on_click(.RemindMenu(pick.clone()))
+                v.describe_click_label("Change the reminder")
+            }
+            if o.tags && !x.tags.is_empty() { tag_chips(mut v, a, x.tags, o.room - 50.0) }
+            if o.from && x.meeting_id is .Some(id) && a.meeting(id) is .Some(m) {
+                v.text("from", "${m.title}, ${a.clock(x.created_at)}", v.style(ink(13.0, ui.FACE_REGULAR, hue(a.hue(id)))))
+            }
+        }
+        carried(mut v, x)
+        if o.due && x.due_at is .Some(at) {
+            let text = brain.due_text(at, x.due_has_time, a.day(), a.zone)
+            v.text("due", if text.is_empty() { "Today" } else { text }, v.style(ink(13.0, ui.FACE_REGULAR, if x.status == brain.Status.Done { quiet() } else { amber() })))
+            v.on_click(.Edit(pick.clone()))
+        } else if o.time { v.text("time", a.clock(if o.side == Side.Work { x.done_at ?? x.created_at } else { x.created_at }), v.style(ink(12.0, ui.FACE_MONO, quiet()))) }
+        if o.pin && x.kind == brain.Kind.Action && x.status == brain.Status.Open {
+            let on = x.today_date is .Some(_)
+            icon_button(mut v, "pin", if on { "pin.fill" } else { "pin" }, if on { "Remove from Today" } else { "Pin to Today" }, if on { red() } else { quiet() }, .Pin(x.id.clone()))
+        }
+    }
+    row_menu(mut v, o.side, x.id)
+}
+
+pub fn tag_chips(mut v: ui.View<Msg>, a: App, tags: Vec<brain.Tag>, room: f32) {
+    let names: Vec<str> = []
+    let widths: Vec<f32> = []
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    for t in tags {
+        let n = "${if t.kind == brain.TagKind.Person { "@" } else { "#" }}${a.entity(brain.entity_key(t)).name}"
+        widths.push(v.measure_text(n, font) + 16.0)
+        names.push(n)
+    }
+    v.col("tags", ui.Box { gap: 5.0 }) { mut v =>
+        for (from, to) in wrap(widths, 6.0, room) {
+            v.row("r$from", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                for i in from..to { chip(mut v, "c$i", names[i], if tags[i].kind == brain.TagKind.Person { blue() } else { violet() }, .Person(brain.entity_key(tags[i]))) }
+            }
+        }
+    }
+}
+
+// ---- boxes for typing ----
+
+/// The place of one of Apple's text boxes. `a.tall` follows what is typed.
+pub fn slot(mut v: ui.View<Msg>, a: App, id: u32, text: str, hint: str, size: f32, most: f32) {
+    let tall = std.num.clamp(a.tall[id.to_u64()], size * 1.25, most)
+    v.stack("slot$id", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
+        if text.is_empty() { v.text("hint", hint, v.style(ink(size, ui.FACE_REGULAR, quiet()))) }
+        else if a.plain { v.text_box("plain", text, .Fill, .Hug, v.style(ink(size, ui.FACE_REGULAR, paper()))) }
+        v.surface("box", id, .Fill, .Fill)
+    }
+}
+
+/// A slot with a border, for the filter and the editor.
+pub fn boxed_slot(mut v: ui.View<Msg>, a: App, id: u32, text: str, hint: str, at: u32) {
+    let lit = at == id
+    v.row("field$id", ui.Box { align: .Center, style: v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(11.0, 8.0), bg: .Some(ui.Color.from_rgb(0x191215, 1.0)), border_w: 1.0, border: .Some(if lit { red() } else { light(0.22) }) }) }) { mut v =>
+        v.on_click(.Type(id))
+        slot(mut v, a, id, text, hint, 14.0, 180.0)
+    }
+}
+
+pub fn editing(a: App, side: Side, id: str) -> bool {
+    if a.edit is .None { return false }
+    if a.pick is .Some(p) { p.side == side && p.id == id } else { false }
+}
+
+/// The open editor. Clicking away saves, and only Esc drops the change.
+pub fn editor(mut v: ui.View<Msg>, a: App, key: str, room: f32) {
+    let .Some(e) = a.edit.clone() else { return }
+    let at = if e.side == Side.Panel { a.panel_box } else { a.main_box }
+    let st = card(a.look, true)
+    st.pad = ui.Insets.all(12.0)
+    v.col(key, ui.Box { gap: 10.0, style: v.style(st) }) { mut v =>
+        v.on_click(.Hold)
+        let hint = match e.target { .Item(_) => "Text", .Name(_) => "Name", .Role(_) => "Role", .Detail(_, _) => "Project: Nexus", .Note(_) => "New note", .Remind(_) => "3pm, in 2 hours, tomorrow 10am", .NewEntity(k) => if k == brain.TagKind.Person { "Name of the person" } else { "Name of the project" } }
+        boxed_slot(mut v, a, TEXT_BOX, e.text, hint, at)
+        if e.target is .Item(_) {
+            if e.kind == brain.Kind.Action {
+                v.row("due", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("name", "Due", v.style(small()))
+                    v.col("f", ui.Box { w: .Fill }) { mut v => boxed_slot(mut v, a, DUE_BOX, e.due, "3pm, tomorrow, Jan 4", at) }
+                    if !e.due.is_empty() { icon_button(mut v, "clear", "xmark", "Clear due time", quiet(), .NoDue) }
+                }
+                if !e.problem.is_empty() { v.text("problem", e.problem, v.style(ink(13.0, ui.FACE_REGULAR, amber()))) }
+            }
+            if !e.tags.is_empty() { edit_tags(mut v, a, e.tags, room - 24.0) }
+            boxed_slot(mut v, a, FIND_BOX, e.find, "Add a person or project", at)
+            for i in 0..e.found.len() {
+                v.row("found$i", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(8.0, 5.0), bg: if i == 0 { .Some(light(0.1)) } else { .None }, hover_bg: .Some(light(0.14)) }) }) { mut v =>
+                    v.text("n", e.found[i].entity.name, v.style(ink(13.0, ui.FACE_MEDIUM, if e.found[i].entity.kind == brain.TagKind.Person { blue() } else { violet() })))
+                    v.text("w", if e.found[i].lines.is_empty() { e.found[i].entity.role } else { reason(e.found[i].lines[0], e.find) }, v.style(small()))
+                }
+                v.on_click(.Tag(i))
+            }
+        }
+        if e.target is .Remind(id) {
+            if a.item(id) is .Some(x) { v.text_box("about", "Remind me: ${brain.excerpt(x.clean_text, "")}", .Fill, .Hug, v.style(small())) }
+            if !e.problem.is_empty() { v.text("problem", e.problem, v.style(ink(13.0, ui.FACE_REGULAR, amber()))) }
+        }
+        v.row("acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            text_button(mut v, "save", if e.target is .Remind(_) { "Remind me" } else { "Save" }, "Enter", true, .Save)
+            text_button(mut v, "cancel", "Cancel", "Esc", false, .Cancel)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            let can = match e.target { .Item(_) => true, .Detail(key, i) => i < a.entity(key).details.len(), _ => false }
+            if can { text_button(mut v, "delete", "Delete", "", false, .Delete) }
+        }
+    }
+}
+
+priv fn edit_tags(mut v: ui.View<Msg>, a: App, tags: Vec<brain.Tag>, room: f32) {
+    let names: Vec<str> = []
+    let widths: Vec<f32> = []
+    for t in tags { let n = a.entity(brain.entity_key(t)).name; widths.push(v.measure_text(n, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 44.0); names.push(n) }
+    v.col("tags", ui.Box { gap: 5.0 }) { mut v =>
+        for (from, to) in wrap(widths, 6.0, room) {
+            v.row("r$from", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                for i in from..to {
+                    v.row("c$i", ui.Box { w: .Hug, align: .Center, style: v.style(ui.Style { radius: 7.0, pad: ui.Insets { left: 9.0, top: 1.0, right: 1.0, bottom: 1.0 }, bg: .Some(light(0.08)) }) }) { mut v =>
+                        v.text("t", names[i], v.style(ink(13.0, ui.FACE_REGULAR, if tags[i].kind == brain.TagKind.Person { blue() } else { violet() })))
+                        icon_button(mut v, "x", "xmark", "Remove ${names[i]}", quiet(), .Untag(i))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Quick to light up, slower to fade.
+const GLOW: motion.Token = motion.Token { enter: motion.Spring { duration: 0.1, bounce: 0.0 }, exit: motion.Spring { duration: 0.4, bounce: 0.0 } }
+
+priv fn between(x: ui.Color, y: ui.Color, t: f32) -> ui.Color { ui.Color { r: x.r + (y.r - x.r) * t, g: x.g + (y.g - x.g) * t, b: x.b + (y.b - x.b) * t, a: x.a + (y.a - x.a) * t } }
+
+/// The capture field. The main window and the panel show the same one.
+pub fn capture_card(mut v: ui.View<Msg>, a: App, id: u32, lit: bool) {
+    let st = card(a.look, lit)
+    st.pad = ui.Insets.xy(16.0, 12.0)
+    st.border = .Some(if lit { ui.Color.from_rgb(0xC24454, 1.0) } else { hairline(a.look.contrast) })
+    v.col("capture", ui.Box { gap: 10.0, style: v.style(st) }) { mut v =>
+        v.on_click(.Type(id))
+        v.row("line", ui.Box { gap: 12.0 }) { mut v =>
+            v.system_symbol("mark", "brain", 24.0, 17.0, 1, .Color { color: red() })
+            v.col("field", ui.Box { w: .Fill, pad: ui.Insets { top: 2.0 } }) { mut v => slot(mut v, a, id, a.draft, "Save a note or ask", 17.0, 170.0) }
+            if a.linked() is .Some(m) {
+                let tone = a.hue(m.id)
+                v.row("meeting", ui.Box { w: .Hug, align: .Center, style: v.style(ui.Style { radius: 7.0, pad: ui.Insets { left: 10.0, top: 1.0, right: 2.0, bottom: 1.0 }, bg: .Some(hue_dark(tone).with_alpha(0.7)) }) }) { mut v =>
+                    v.text("t", "${if m.start_at <= a.now { "In now" } else { "Up next" }}: ${m.title}", v.style(ink(13.0, ui.FACE_REGULAR, hue(tone))))
+                    icon_button(mut v, "x", "xmark", "Do not link to this meeting", quiet(), .Unlink)
+                }
+            } else { v.text("none", "No meeting", v.style(small())) }
+        }
+        if !a.offers.is_empty() {
+            v.col("offers", ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..a.offers.len() {
+                    let o = a.offers[i].clone()
+                    let on = i == a.offer
+                    let glow = std.num.clamp(v.spring("glow$i", if on && a.glow_ns is .Some(_) { 1.0 } else { 0.0 }, GLOW), 0.0, 1.0)
+                    v.row("o$i", ui.Box { gap: 9.0, align: .Center, style: v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(8.0, 5.0), bg: if on { .Some(between(ui.Color.from_rgb(0x4A1D29, 1.0), ui.Color.from_rgb(0xB8324A, 1.0), glow)) } else { .None }, hover_bg: if on { .None } else { .Some(light(0.12)) }, border_w: 1.0, border: .Some(rose().with_alpha(glow)) }) }) { mut v =>
+                        v.text("n", o.name, v.style(ink(14.0, ui.FACE_MEDIUM, between(match o.kind { .Person => blue(), .Project => violet(), .Meeting => rose() }, paper(), glow))))
+                        v.text("w", o.why, v.style(ink(13.0, ui.FACE_REGULAR, between(quiet(), paper(), glow))))
+                        if on { v.spacer("gap", .Fill, .Fixed(1.0)); cap(mut v, "enter", "Enter") }
+                    }
+                    v.on_click(.Offer(i))
+                }
+            }
+        }
+        chips_below(mut v, a)
+    }
+}
+
+/// What the line will become, updated with every key.
+priv fn chips_below(mut v: ui.View<Msg>, a: App) {
+    v.row("under", ui.Box { gap: 8.0, align: .Center, min_h: 24.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if brain.trimmed(a.draft).is_empty() {
+            for (k, t) in [("@", "person"), ("#", "project"), ("?", "at the end asks")] { cap(mut v, k, k); v.text("t$k", t, v.style(small())) }
+            return
+        }
+        if brain.held(a.draft, a.blocked) is .Some(h) {
+            v.system_symbol("stop", "hand.raised.fill", 16.0, 12.0, 1, .Color { color: amber() })
+            v.text("held", held_words(h), v.style(ink(13.0, ui.FACE_REGULAR, amber())))
+            return
+        }
+        let p = a.parsed()
+        if p.mode == brain.Mode.Ask { chip(mut v, "ask", "Ask Brain", violet(), .Hold); v.text("a", "Answers are not built yet", v.style(small())); return }
+        chip(mut v, "kind", if p.kind == brain.Kind.Action { "Action" } else { "Fact" }, paper(), .Kind)
+        if p.due is .Some(d) {
+            let text = brain.due_text(d.at, d.has_time, a.day(), a.zone)
+            chip(mut v, "due", if p.must_today { if d.has_time { "Today $text" } else { "Today" } } else { text }, amber(), .Hold)
+        }
+        for i in 0..p.tags.len() {
+            let t = p.tags[i].tag.clone()
+            if t.kind == brain.TagKind.Meeting { if a.meeting_named(t.slug) is .Some(m) { chip(mut v, "g$i", m.title, rose(), .Hold) } }
+            else { chip(mut v, "g$i", a.entity(brain.entity_key(t)).name, if t.kind == brain.TagKind.Person { blue() } else { violet() }, .Hold) }
+        }
+        if p.must_today { v.text("pin", "On Today", v.style(small())) }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        cap(mut v, "ct", "⌘T")
+        v.text("tt", if p.kind == brain.Kind.Action { "Fact" } else { "Action" }, v.style(small()))
+    }
+}
+
+/// The right-click and `M` menu, above everything.
+pub fn menu_over(mut v: ui.View<Msg>, a: App, side: bool) {
+    let .Some(m) = a.menu.clone() else { return }
+    if (m.pick.side == Side.Panel) != side { return }
+    let x = std.num.clamp(m.x, 8.0, std.num.max(v.width() - 228.0, 8.0))
+    let y = std.num.clamp(m.y, 8.0, std.num.max(v.height() - 40.0 - m.choices.len().to_f32() * 32.0, 8.0))
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        // Blood keeps keys from everything behind this layer, so they are bound again on it.
+        bind_keys(mut v, a, if side { .Panel } else { .Main })
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.MenuOff)
+        v.decorative()
+        v.col("place", ui.Box { w: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            v.col("list", ui.Box { w: .Fixed(220.0), style: v.style(ui.Style { overlay: true, radius: 10.0, pad: ui.Insets.all(5.0), bg: .Some(ui.Color.from_rgb(0x33272E, 1.0)), border_w: 1.0, border: .Some(light(0.2)), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
+                let x = a.item(m.pick.id)
+                for i in 0..m.choices.len() {
+                    let (name, key): (str, str) = match m.choices[i] {
+                        .Copy => ("Copy as Markdown", "⌘C"), .Edit => ("Edit", "E")
+                        .Check => (if x is .Some(t) && t.status == brain.Status.Done { "Open again" } else { "Mark done" }, "Space")
+                        .Pin => (if x is .Some(t) && t.today_date is .Some(_) { "Remove from Today" } else { "Pin to Today" }, "T")
+                        .Delete => ("Delete", "")
+                        .Switch => (if x is .Some(t) && t.kind == brain.Kind.Action { "Move to What I know" } else { "Move to What I owe" }, "S")
+                        .Remind => (if x is .Some(t) && t.remind_at is .Some(_) { "Change the reminder…" } else { "Remind me…" }, "R")
+                        .In(n) => (if n == 60 { "In 1 hour" } else { "In $n minutes" }, a.clock(a.now + n * 60_000))
+                        .Soon(n) => (fitted(mut v, m.soon[n].title, ui.Font.sized(13.0, ui.FACE_REGULAR), 110.0), brain.due_text(m.soon[n].start_at, true, a.day(), a.zone))
+                        .Tomorrow => ("Tomorrow", "9:00 AM"), .Custom => ("Custom…", ""), .NoReminder => ("Remove the reminder", "")
+                    }
+                    v.row("m$i", ui.Box { gap: 8.0, align: .Center, h: .Fixed(31.0), style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), bg: if i == m.at { .Some(ui.Color.from_rgb(0x5A2230, 1.0)) } else { .None }, hover_bg: .Some(ui.Color.from_rgb(0x5A2230, 1.0)) }) }) { mut v =>
+                        v.text("n", name, v.style(ink(13.0, ui.FACE_REGULAR, paper())))
+                        v.spacer("gap", .Fill, .Fixed(1.0))
+                        if !key.is_empty() { v.text("k", key, v.style(ink(12.0, ui.FACE_REGULAR, quiet()))) }
+                    }
+                    v.on_click(.Do(m.choices[i]))
+                }
+            }
+        }
+    }
+}
+
+pub fn toast_over(mut v: ui.View<Msg>, a: App, low: f32) {
+    let .Some(t) = a.toast.clone() else { return }
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: low }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.row("pop", ui.Box { w: .Hug, gap: 12.0, align: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, fade_exit: true, radius: 10.0, pad: ui.Insets.xy(14.0, 8.0), bg: .Some(ui.Color.from_rgb(0x3B2D35, 1.0)), border_w: 1.0, border: .Some(light(0.22)), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.4 }) }) { mut v =>
+            v.text("t", t.text, v.style(ink(13.0, ui.FACE_REGULAR, paper())))
+            v.describe_live_polite()
+            if !t.undo.is_empty() { chip(mut v, "undo", "Undo ⌘Z", rose(), .Undo) }
+        }
+    }
+}

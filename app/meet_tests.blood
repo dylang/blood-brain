@@ -1,0 +1,97 @@
+/// Meetings from a calendar, the countdown and Get ready.
+namespace blood_brain
+
+fn event(id: str, title: str, from: i64, to: i64) -> brain.Event { brain.Event { id: id.clone(), title: title.clone(), start_at: LATE + from * 60_000, end_at: LATE + to * 60_000 } }
+
+fn live(mut a: App, move list: Vec<brain.Event>) { a.links.calendar = .File; a.cal = list; a.refresh() }
+
+/// What VoiceOver reads at a place in a window, or nothing if it is not drawn.
+fn says(a: App, win: Win, path: str) -> str {
+    let w = if win == Win.Main { ui.Scene.open<Msg>(2048, 1180.0, 780.0) } else { ui.Scene.open<Msg>(1024, PANEL_W, 900.0) }
+    shown(mut w, a, win)
+    let id = ui.Id.root().child("root")
+    for key in path.split(">") { id = id.child(key) }
+    w.a11y.speak(id)
+}
+
+const NEXT_WORDS: str = "body>next>words>"
+fn under(a: App) -> str { says(a, .Panel, "${NEXT_WORDS}r>u") }
+
+test "Get ready shows open actions first, then facts, for the people in the meeting" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let e = event("x1", "One to one", 8, 30)
+        e.guests = ["Vega, Tomas", "maya.lindqvist@example.com", "stranger@example.com"]
+        live(mut a, [e])
+        assert a.meetings.len() == 1 && a.meetings[0].people == ["tomas-vega", "maya-lindqvist"]
+        assert under(a).contains("in 8 min") && says(a, .Panel, "${NEXT_WORDS}ready").contains("Get ready")
+        a.act(.Prepare("x1"))
+        assert a.prep.len() == 5 && a.prep[0].kind == brain.Kind.Action && a.prep[4].kind == brain.Kind.Fact
+        let seen_fact = false
+        for x in a.prep { if x.kind == brain.Kind.Fact { seen_fact = true } else { assert !seen_fact } }
+        assert says(a, .Panel, "${NEXT_WORDS}ready").contains("Hide")
+        // No row is in the panel twice.
+        let rows = a.rows(.Panel)
+        for i in 0..rows.len() { for j in 0..i { assert rows[i] != rows[j] } }
+        assert rows.len() >= a.prep.len()
+        // Finishing one takes it off the list.
+        let id = a.prep[0].id.clone()
+        a.act(.Check(id.clone()))
+        save(mut a, mut v)?
+        assert !a.prep.any(|x| x.id == id)
+        a.act(.Prepare("x1"))
+        assert a.prep.is_empty() && says(a, .Panel, "body>prep").is_empty()
+    }
+}
+
+test "the last five minutes count seconds, only while the panel is open" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        live(mut a, [event("x1", "Sync", 4, 30)])
+        a.now += 13_000
+        assert a.next_beat() is .None
+        a.panel = true
+        assert a.next_beat() is .Some(t) && t > a.now_ns && t <= a.now_ns + 1_001_000_000
+        assert under(a).contains("in 3:47")
+        live(mut a, [event("x1", "Sync", 9, 30)])
+        assert a.next_beat() is .None && under(a).contains("in 9 min")
+        live(mut a, [event("x1", "Sync", 90, 120)])
+        assert under(a).contains("in 1 hour 30 min") && says(a, .Panel, "${NEXT_WORDS}ready").is_empty()
+    }
+}
+
+test "a meeting from the calendar is kept once a note belongs to it, and not before" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        live(mut a, [event("x1", "Vendor call", -5, 30), event("x2", "Later on", 60, 90)])
+        hear(mut a, "They ship in March", ENTER, "")
+        save(mut a, mut v)?
+        assert named(a, "They ship in March") is .Some(x) && x.meeting_id == .Some("x1")
+        assert v.state.meetings.contains("x1") && !v.state.meetings.contains("x2")
+        // It is still there when the calendar is not.
+        a.links.calendar = .Typed
+        a.cal = []
+        a.refresh()
+        assert a.meeting("x1") is .Some(m) && m.title == "Vendor call" && a.meetings.is_empty()
+        assert says(a, .Panel, "body>free").contains("Nothing else today")
+    }
+}
+
+test "meetings at the same time and later can be opened" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        let off = event("x0", "Not going", -5, 30)
+        off.reply = .Declined
+        let day = event("x9", "Holiday", -600, 600)
+        day.all_day = true
+        live(mut a, [off, day, event("x1", "Mine", -5, 30), event("x2", "Other room", -5, 30), event("x3", "Soon", 40, 50), event("x4", "Evening", 120, 150)])
+        assert says(a, .Panel, "body>also>x2") == "Other room 3:03 PM to 3:38 PM, button"
+        assert says(a, .Panel, "body>rest>x4").starts_with("Evening ")
+        assert says(a, .Panel, "body>next>words>l>b").contains("Soon")
+        for x in ["body>also>x0", "body>also>x9", "body>rest>x3"] { assert says(a, .Panel, x).is_empty() }
+        a.act(.Panel)
+        a.act(.Person("meeting/x4"))
+        assert !a.panel && a.tab == Tab.Find && a.person == "meeting/x4"
+        assert says(a, .Main, "page>panes>left>find>page>notes").contains("No notes from this meeting")
+    }
+}

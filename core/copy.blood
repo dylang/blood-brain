@@ -1,0 +1,194 @@
+/// Links and marks inside text, and copying as Markdown and HTML.
+namespace brain
+
+@derive(Eq)
+pub struct Span { pub text: str, pub url: Option<str> }
+
+pub fn spans(text: str) -> Vec<Span> {
+    let lower = std.text.ascii_lower_str(text)
+    let out: Vec<Span> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let before: u32 = ' '
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let glued = is_word_char(before) || before == '_' || before == '@'
+        if !glued && link_starts(lower, at) {
+            let end = link_end(text, at)
+            if end - at >= 8 {
+                if at > from { out.push(Span { text: text[from..at].clone(), url: .None }) }
+                let shown = text[at..end].clone()
+                let url = if lower[at..end].starts_with("www.") { "https://$shown" } else { shown.clone() }
+                out.push(Span { text: shown, url: .Some(url) })
+                from = end
+                at = end
+                before = ' '
+                continue
+            }
+        }
+        let c: u32 = d.c
+        before = c
+        at += d.len
+    }
+    if from < text.len() { out.push(Span { text: text[from..text.len()].clone(), url: .None }) }
+    out
+}
+
+/// Sentence punctuation after a link is not part of it. A closing bracket is kept only if the link opened one.
+priv fn link_end(text: str, start: u64) -> u64 {
+    let end = start
+    for c: u32 in text[start..text.len()].chars() {
+        if is_space(c) || c == '<' || c == '>' || c == '"' { break }
+        end += std.text.from_scalar(c).len()
+    }
+    while end > start {
+        let last = text[start..end]
+        let sentence = false
+        for p in [".", ",", ";", ":", "!", "?", "'", "]"] { if last.ends_with(p) { sentence = true } }
+        if !sentence && !(last.ends_with(")") && last.count("(") < last.count(")")) { break }
+        end -= 1
+    }
+    end
+}
+
+@derive(Eq)
+pub struct Mark { pub text: str, pub on: bool }
+
+/// Splits text so the typed part can be highlighted.
+pub fn marks(text: str, q: str) -> Vec<Mark> {
+    let ws = words(q)
+    let out: Vec<Mark> = []
+    let word = ""
+    let other = ""
+    for c: u32 in text.chars() {
+        // Loose accents stay with the letter before them.
+        if is_word_char(c) || (c >= 0x300 && c <= 0x36f && !word.is_empty()) {
+            add_mark(mut out, mut other, false)
+            std.text.push_scalar(mut word, c)
+        } else {
+            mark_word(mut out, mut word, ws)
+            std.text.push_scalar(mut other, c)
+        }
+    }
+    mark_word(mut out, mut word, ws)
+    add_mark(mut out, mut other, false)
+    out
+}
+
+/// The part of a text to show in a narrow list: the line that matched, from a few words before the match.
+pub fn excerpt(text: str, q: str) -> str {
+    let first: Option<str> = .None
+    for l in text.split("\n") {
+        if trimmed(l).is_empty() { continue }
+        if first is .None { first = .Some(l.clone()) }
+        let before = ""
+        for m in marks(l, q) {
+            if !m.on { before.push(m.text); continue }
+            if before.len() <= 24 { return l.clone() }
+            let from = before.len()
+            let bytes = std.bytes.of_str(before)
+            let gaps: u64 = 0
+            while from > 0 && gaps < 3 && before.len() - from < 24 { from -= 1; if bytes[from] == 32 { gaps += 1 } }
+            while from < before.len() && bytes[from] != 32 { from += 1 }
+            return "…${trimmed(l[from..l.len()])}"
+        }
+    }
+    first ?? ""
+}
+
+priv fn add_mark(mut out: Vec<Mark>, mut text: str, on: bool) {
+    if text.is_empty() { return }
+    out.push(Mark { text: text.clone(), on })
+    text = ""
+}
+
+priv fn mark_word(mut out: Vec<Mark>, mut word: str, ws: Vec<str>) {
+    let plain = fold(word)
+    let want: u64 = 0
+    for w in ws { if plain.starts_with(w) && w.len() > want { want = w.len() } }
+    let on = ""
+    let rest = ""
+    for c: u32 in word.chars() {
+        let into_mark = want > 0 && fold(on).len() < want
+        if into_mark { std.text.push_scalar(mut on, c) } else { std.text.push_scalar(mut rest, c) }
+    }
+    add_mark(mut out, mut on, true)
+    add_mark(mut out, mut rest, false)
+    word = ""
+}
+
+@derive(Eq)
+pub struct Copied { pub md: str, pub html: str }
+pub struct Block { pub title: str, pub lines: Vec<str> }
+
+pub fn copy_text(t: str) -> Copied {
+    let s = trimmed(t)
+    Copied { html: "<p>${rich(s)}</p>", md: s }
+}
+
+/// Later lines of one bullet are indented two spaces, so they stay inside that bullet.
+pub fn copy_blocks(title: str, intro: str, blocks: Vec<Block>) -> Copied {
+    let lead = trimmed(intro)
+    let md = "**$title**"
+    let html = "<p><b>${escape(title)}</b>"
+    if !lead.is_empty() {
+        md.push("\n")
+        md.push(lead)
+        html.push("<br>")
+        html.push(rich(lead))
+    }
+    html.push("</p>")
+    for b in blocks {
+        if b.lines.is_empty() { continue }
+        md.push("\n\n**${b.title}**")
+        html.push("<p><b>${escape(b.title)}</b></p><ul>")
+        for l in b.lines {
+            let s = trimmed(l)
+            md.push("\n- ${s.replace("\n", "\n  ")}")
+            html.push("<li>${rich(s)}</li>")
+        }
+        html.push("</ul>")
+    }
+    Copied { md, html }
+}
+
+pub fn copy_meeting(m: Meeting, items: Vec<Item>) -> Copied { copy_blocks(m.title, "", by_kind(items)) }
+
+pub fn copy_entity(e: Entity, items: Vec<Item>) -> Copied {
+    let lines: Vec<str> = []
+    if !e.role.is_empty() { lines.push("Role: ${e.role}") }
+    for d in e.details { lines.push("${d.label}: ${d.value}") }
+    let blocks: Vec<Block> = [Block { title: "Details", lines }]
+    for b in move by_kind(items) { blocks.push(b) }
+    copy_blocks(e.name, "", blocks)
+}
+
+priv fn by_kind(items: Vec<Item>) -> Vec<Block> {
+    let actions: Vec<str> = []
+    let facts: Vec<str> = []
+    for x in items {
+        if x.status == Status.Archived { continue }
+        if x.kind == Kind.Action {
+            actions.push("${x.clean_text}${if x.status == Status.Done { " (done)" } else { "" }}")
+        } else { facts.push(x.clean_text.clone()) }
+    }
+    [Block { title: "Actions", lines: actions }, Block { title: "Facts", lines: facts }]
+}
+
+priv fn rich(t: str) -> str {
+    let out = ""
+    for s in spans(t) {
+        if s.url is .Some(u) {
+            out.push("<a href=\"")
+            out.push(escape(u))
+            out.push("\">")
+            out.push(escape(s.text))
+            out.push("</a>")
+        } else { out.push(escape(s.text).replace("\n", "<br>")) }
+    }
+    out
+}
+
+priv fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}

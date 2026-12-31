@@ -1,0 +1,303 @@
+/// Turns a typed line into an action, a fact or a question. No AI, no clock: `now` is passed in.
+namespace brain
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Capture, Ask }
+
+/// `start..end` are byte positions in the raw text, sigil included.
+@derive(Eq)
+pub struct TagRef { pub tag: Tag, pub start: u64, pub end: u64 }
+
+@derive(Eq)
+pub struct Due { pub at: i64, pub has_time: bool, pub source: str }
+
+@derive(Eq)
+pub struct Parsed {
+    pub mode: Mode
+    pub kind: Kind
+    pub reason: str
+    pub tags: Vec<TagRef>
+    pub due: Option<Due>
+    pub must_today: bool
+    pub raw: str
+}
+
+const VERBS: str = "get,send,follow up,ask,schedule,review,fix,call,book,write,email,ping,draft,prepare,finish,confirm,check,share,update"
+const DAYS: str = "monday,tuesday,wednesday,thursday,friday,saturday,sunday"
+/// Decided December 26, 2026.
+const EOD_HOUR: u64 = 18
+
+pub fn parse(raw: str, now: i64, zone: Zone, override: Option<Kind>) -> Parsed {
+    let text = trimmed(raw)
+    let plain = without_links(raw)
+    let lower = std.text.lower(text)
+    let question = text.starts_with("?") || (text.ends_with("?") && !text.contains("\n"))
+    let is_fact = lower.starts_with("fact:") || lower.starts_with("remember:")
+    let due: Option<Due> = if is_fact { .None } else { parse_due(plain, now, zone) }
+    let kind: Kind = .Fact
+    let reason = "no action signal"
+    if is_fact { reason = "fact: prefix" }
+    else if todo_prefix(lower) > 0 { kind = .Action; reason = "todo prefix" }
+    else if first_verb(lower) is .Some(v) { kind = .Action; reason = "starts with \"$v\"" }
+    else if due is .Some(d) { kind = .Action; reason = "deadline \"${d.source}\"" }
+    if override is .Some(k) && k != kind { kind = k; reason = "you changed it" }
+    if kind != Kind.Action { due = .None }
+    let must_today = if due is .Some(d) { zone.day(d.at) == zone.day(now) } else { false }
+    Parsed { mode: if question { .Ask } else { .Capture }, kind, reason, tags: parse_tags(plain), due, must_today, raw: raw.clone() }
+}
+
+/// The text to show: no prefix, one kind of line break, tags replaced by names where `name_of` knows them.
+pub fn clean(p: Parsed, name_of: Tag -> Option<str>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for t in p.tags {
+        if name_of(t.tag) is .Some(name) {
+            out.push(p.raw[at..t.start])
+            out.push(name)
+            at = t.end
+        }
+    }
+    out.push(p.raw[at..p.raw.len()])
+    out = trimmed(out.replace("\r\n", "\n").replace("\r", "\n"))
+    let lower = std.text.ascii_lower_str(out)
+    let cut = todo_prefix(lower)
+    if lower.starts_with("fact:") { cut = 5 }
+    if lower.starts_with("remember:") { cut = 9 }
+    if cut > 0 && cut < out.len() { out = trimmed(out[cut..out.len()]) }
+    for c: u32 in out.chars() {
+        let first = std.text.from_scalar(c)
+        return "${std.text.upper(first)}${out[first.len()..out.len()]}"
+    }
+    out
+}
+
+/// How long the `todo:`, `[]` or `[ ]` prefix is. 0 means there is none.
+priv fn todo_prefix(lower: str) -> u64 {
+    if lower.starts_with("todo:") { 5 } else if lower.starts_with("[]") { 2 } else if lower.starts_with("[ ]") { 3 } else { 0 }
+}
+
+priv fn first_verb(lower: str) -> Option<str> {
+    for v in VERBS.split(",") {
+        if lower == v || lower.starts_with("$v ") { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Like `trim`, but for every kind of Unicode space.
+pub fn trimmed(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c: u32 in s.chars() {
+        let end = at + std.text.from_scalar(c).len()
+        if !is_space(c) {
+            if at < from { from = at }
+            to = end
+        }
+        at = end
+    }
+    if from >= to { "" } else { s[from..to].clone() }
+}
+
+pub fn is_space(c: u32) -> bool { c == 0xfeff || std.text.is_whitespace(std.text.Char(c)) }
+
+/// Links become spaces of the same length, so words in them are ignored and positions still match.
+priv fn without_links(raw: str) -> str {
+    let out = ""
+    let lower = std.text.ascii_lower_str(raw)
+    let hidden = false
+    let at: u64 = 0
+    for c: u32 in raw.chars() {
+        let ch = std.text.from_scalar(c)
+        if hidden && is_space(c) { hidden = false }
+        if !hidden && link_starts(lower, at) { hidden = true }
+        if hidden { for _ in 0..ch.len() { out.push(" ") } } else { out.push(ch) }
+        at += ch.len()
+    }
+    out
+}
+
+priv fn link_starts(lower: str, at: u64) -> bool {
+    for p in ["http://", "https://", "www."] {
+        if std.text.matches_at(lower, at, p) {
+            let next = at + p.len()
+            if next < lower.len() && !is_space(std.text.decode_char(lower, next).c) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_word_char(c: u32) -> bool { std.text.is_alphanumeric(std.text.Char(c)) }
+
+/// A sigil must start a word, so `sam@corp.com` is not a mention. A tag cannot end in `-` or `_`.
+pub fn parse_tags(raw: str) -> Vec<TagRef> {
+    let out: Vec<TagRef> = []
+    let before: u32 = ' '
+    let open: Option<(TagKind, u64)> = .None
+    let end: u64 = 0
+    let at: u64 = 0
+    for c: u32 in raw.chars() {
+        let next = at + std.text.from_scalar(c).len()
+        if open is .Some((kind, start)) {
+            let first = at == start + 1
+            if is_word_char(c) { end = next }
+            else if first || (c != '-' && c != '_') {
+                if end > start { out.push(tag_ref(raw, kind, start, end)) }
+                open = .None
+            }
+        }
+        if open is .None && (is_space(before) || before == '(' || before == ',') {
+            if sigil(c) is .Some(kind) { open = .Some((kind, at)); end = at }
+        }
+        before = c
+        at = next
+    }
+    if open is .Some((kind, start)) { if end > start { out.push(tag_ref(raw, kind, start, end)) } }
+    out
+}
+
+priv fn sigil(c: u32) -> Option<TagKind> {
+    if c == '@' { .Some(.Person) } else if c == '#' { .Some(.Project) } else if c == '~' { .Some(.Meeting) } else { .None }
+}
+
+priv fn tag_ref(raw: str, kind: TagKind, start: u64, end: u64) -> TagRef {
+    TagRef { tag: Tag { kind, slug: std.text.lower(raw[start + 1..end]) }, start, end }
+}
+
+/// One word or number of the text, with where it is.
+struct Tok { text: str, start: u64, end: u64, digits: bool }
+
+/// Splits into runs of digits and runs of letters. `3pm` is two tokens that touch.
+priv fn tokens(lower: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let at: u64 = 0
+    let start: u64 = 0
+    // 0 is between words, 1 is digits, 2 is letters.
+    let run: u64 = 0
+    for c: u32 in lower.chars() {
+        let kind: u64 = if c >= '0' && c <= '9' { 1 } else if is_word_char(c) || c == '_' { 2 } else { 0 }
+        if kind != run {
+            if run > 0 { out.push(Tok { text: lower[start..at].clone(), start, end: at, digits: run == 1 }) }
+            start = at
+            run = kind
+        }
+        at += std.text.from_scalar(c).len()
+    }
+    if run > 0 { out.push(Tok { text: lower[start..at].clone(), start, end: at, digits: run == 1 }) }
+    out
+}
+
+/// Token `i` starts a word and ends one.
+priv fn whole(ts: Vec<Tok>, i: u64) -> bool { starts_word(ts, i) && ends_word(ts, i) }
+priv fn starts_word(ts: Vec<Tok>, i: u64) -> bool { i == 0 || ts[i - 1].end < ts[i].start }
+priv fn ends_word(ts: Vec<Tok>, i: u64) -> bool { i + 1 >= ts.len() || ts[i].end < ts[i + 1].start }
+
+/// Exactly one space between token `i` and the next.
+priv fn spaced(lower: str, ts: Vec<Tok>, i: u64) -> bool {
+    i + 1 < ts.len() && lower[ts[i].end..ts[i + 1].start] == " "
+}
+
+/// Token `i`, or 0 or 1 space before it.
+priv fn near(lower: str, ts: Vec<Tok>, i: u64) -> bool {
+    i + 1 < ts.len() && (ts[i].end == ts[i + 1].start || one_space(lower, ts[i].end, ts[i + 1].start))
+}
+
+priv fn one_space(lower: str, a: u64, b: u64) -> bool { b > a && trimmed(lower[a..b]).is_empty() && std.text.floor_char_boundary(lower, b - 1) == a }
+
+/// Where a phrase starts, including a word such as `by` in front of token `i`.
+priv fn lead(lower: str, ts: Vec<Tok>, i: u64, words: Vec<str>) -> u64 {
+    if i > 0 && whole(ts, i - 1) && spaced(lower, ts, i - 1) && words.contains(ts[i - 1].text) { ts[i - 1].start } else { ts[i].start }
+}
+
+pub fn parse_due(raw: str, now: i64, zone: Zone) -> Option<Due> {
+    let lower = std.text.ascii_lower_str(raw)
+    let ts = tokens(lower)
+    let local = zone.local(now)
+    if relative(lower, ts, now, local.date, zone) is .Some(d) { return .Some(d) }
+
+    let day: Option<std.time.Date> = .None
+    let day_source = ""
+    let eod = ""
+    let clock: Option<(u64, u64, str)> = .None
+    for i in 0..ts.len() {
+        if day is .None && whole(ts, i) && named_day(ts[i].text, local.date) is .Some(d) {
+            day = .Some(d)
+            day_source = lower[lead(lower, ts, i, ["by", "on", "next"])..ts[i].end].clone()
+        }
+        if eod.is_empty() && whole(ts, i) {
+            let end: u64 = if ts[i].text == "eod" { ts[i].end } else if end_of_day(lower, ts, i) { ts[i + 2].end } else { 0 }
+            if end > 0 { eod = lower[lead(lower, ts, i, ["by"])..end].clone() }
+        }
+        if clock is .None { clock = clock_at(lower, ts, i) }
+    }
+    let on: std.time.Date = day ?? local.date
+    if clock is .Some((h, m, source)) {
+        let at = zone.ms(at_time(on, h, m))
+        // A bare time that already passed means tomorrow.
+        if day is .None && at < now { at = zone.ms(at_time(std.time.add_days(on, 1), h, m)) }
+        return .Some(Due { at, has_time: true, source: trimmed("$day_source $source") })
+    }
+    let at = zone.ms(at_time(on, EOD_HOUR, 0))
+    if !eod.is_empty() { return .Some(Due { at, has_time: true, source: trimmed("$eod $day_source") }) }
+    if day is .Some(_) { return .Some(Due { at, has_time: false, source: day_source }) }
+    .None
+}
+
+/// `in 2h`, `in 45 min`, `in 3 days`
+priv fn relative(lower: str, ts: Vec<Tok>, now: i64, today: std.time.Date, zone: Zone) -> Option<Due> {
+    for i in 0..ts.len() {
+        if i + 2 >= ts.len() { return .None }
+        let n = ts[i + 1]
+        if ts[i].text != "in" || !whole(ts, i) || !spaced(lower, ts, i) || !n.digits || n.text.len() > 3 { continue }
+        if !near(lower, ts, i + 1) || !ends_word(ts, i + 2) { continue }
+        let count = std.num.parse_i64(n.text) ?? continue
+        let source = lower[ts[i].start..ts[i + 2].end].clone()
+        let unit = ts[i + 2].text.clone()
+        if one_of(unit, ["d", "day", "days"]) {
+            return .Some(Due { at: zone.ms(at_time(std.time.add_days(today, count), EOD_HOUR, 0)), has_time: false, source })
+        }
+        if one_of(unit, ["m", "min", "mins", "minute", "minutes"]) { return .Some(Due { at: now + count * 60_000, has_time: true, source }) }
+        if one_of(unit, ["h", "hr", "hrs", "hour", "hours"]) { return .Some(Due { at: now + count * 3_600_000, has_time: true, source }) }
+    }
+    .None
+}
+
+priv fn one_of(word: str, words: Vec<str>) -> bool { words.contains(word) }
+
+/// A weekday that matches today means next week.
+priv fn named_day(word: str, today: std.time.Date) -> Option<std.time.Date> {
+    if word == "today" || word == "tonight" { return .Some(today) }
+    if word == "tomorrow" { return .Some(std.time.add_days(today, 1)) }
+    let names = DAYS.split(",")
+    for i in 0..7 {
+        if names[i] == word {
+            // Day 0 of the calendar, January 1, 1970, was a Thursday.
+            let now = (std.time.days_from_civil(today) + 3) % 7
+            let ahead = (i.to_i64() - now + 7) % 7
+            return .Some(std.time.add_days(today, if ahead == 0 { 7 } else { ahead }))
+        }
+    }
+    .None
+}
+
+priv fn end_of_day(lower: str, ts: Vec<Tok>, i: u64) -> bool {
+    i + 2 < ts.len() && ts[i].text == "end" && ts[i + 1].text == "of" && ts[i + 2].text == "day" && spaced(lower, ts, i) && spaced(lower, ts, i + 1) && ends_word(ts, i + 2)
+}
+
+/// `3pm`, `at 3:30 pm`, `by 11:59pm`
+priv fn clock_at(lower: str, ts: Vec<Tok>, i: u64) -> Option<(u64, u64, str)> {
+    if !ts[i].digits || !starts_word(ts, i) || ts[i].text.len() > 2 { return .None }
+    let last = i
+    let m: u64 = 0
+    if i + 2 < ts.len() && lower[ts[i].end..ts[i + 1].start] == ":" && ts[i + 1].digits && ts[i + 1].text.len() == 2 {
+        last = i + 1
+        m = std.num.parse_u64(ts[last].text) ?? return .None
+    }
+    if !near(lower, ts, last) || !ends_word(ts, last + 1) { return .None }
+    let half = ts[last + 1].text.clone()
+    if half != "am" && half != "pm" { return .None }
+    let h = std.num.parse_u64(ts[i].text) ?? return .None
+    if h < 1 || h > 12 || m > 59 { return .None }
+    let source = lower[lead(lower, ts, i, ["at", "by"])..ts[last + 1].end].clone()
+    .Some((h % 12 + if half == "pm" { 12 } else { 0 }, m, source))
+}

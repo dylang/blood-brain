@@ -1,0 +1,198 @@
+/// Tries every order of events on one item: checked here, checked on the phone, dates moved, midnight on two Macs,
+/// and a sync that can stop at any step.
+namespace brain
+
+@derive(Copy, Eq, Show)
+enum Rule {
+    /// The real `merge`.
+    ByField
+    /// The real `merge`, but without remembering what an unconfirmed push sent.
+    NoPending
+    /// The original spec: the newest whole item wins.
+    WholeItem
+}
+
+@derive(Copy, Eq, Ord, Hash)
+struct Copy2 { done: bool, due: u8 }
+
+@derive(Copy, Eq, Ord, Hash)
+enum Phase { Idle, Started, Landed }
+
+@derive(Copy, Eq, Ord, Hash)
+struct Touch { done: bool, due: bool }
+
+@derive(Copy, Eq, Ord, Hash)
+struct World {
+    here: Copy2
+    there: Copy2
+    last: Copy2
+    pending: Option<Copy2>
+    /// What the running sync is sending.
+    sending: Copy2
+    phase: Phase
+    here_newer: bool
+    /// Who changed which field since the last finished sync.
+    by_here: Touch
+    by_there: Touch
+    day: u8
+    broken: u8
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum Step { CheckHere, CheckThere, DateHere, DateThere, Midnight, RollHere, RollThere, Start, Land, Finish, Crash }
+
+@derive(Copy)
+struct Sync { rule: Rule }
+
+const LAST_DAY: u8 = 2
+
+fn to_fields(c: Copy2) -> Fields {
+    Fields { title: "x", done: c.done, due: .Some(When { at: c.due.to_i64(), has_time: false }) }
+}
+
+fn from_fields(f: Fields) -> Copy2 {
+    let at: i64 = if f.due is .Some(w) { w.at } else { 0 }
+    Copy2 { done: f.done, due: at.to_u8() }
+}
+
+fn merged(rule: Rule, s: World) -> Copy2 {
+    if rule == Rule.WholeItem { return if s.here_newer { s.here } else { s.there } }
+    let pending: Option<Fields> = if s.pending is .Some(p) && rule == Rule.ByField { .Some(to_fields(p)) } else { .None }
+    let base = Base { id: "x", last: .Some(to_fields(s.last)), pending }
+    from_fields(merge(.Some(base), to_fields(s.here), to_fields(s.there), s.here_newer).fields)
+}
+
+fn next_date(d: u8) -> u8 { if d == LAST_DAY { 0 } else { d + 1 } }
+
+fn take(rule: Rule, s: World, a: Step) -> Option<World> {
+    let n = s
+    match a {
+        .CheckHere => { n.here.done = !s.here.done; n.by_here.done = true; n.here_newer = true },
+        .DateHere => { n.here.due = next_date(s.here.due); n.by_here.due = true; n.here_newer = true },
+        .CheckThere => { n.there.done = !s.there.done; n.by_there.done = true; n.here_newer = false },
+        .DateThere => { n.there.due = next_date(s.there.due); n.by_there.due = true; n.here_newer = false },
+        .Midnight => {
+            if s.day == LAST_DAY { return .None }
+            n.day += 1
+        },
+        .RollHere => {
+            if s.here.done || s.here.due >= s.day { return .None }
+            n.here.due = s.day
+            n.by_here.due = true
+            n.here_newer = true
+        },
+        // A second Mac that shares the same list.
+        .RollThere => {
+            if s.there.done || s.there.due >= s.day { return .None }
+            n.there.due = s.day
+            n.by_there.due = true
+            n.here_newer = false
+        },
+        // One log entry does all of this. As two entries, a stop between them loses a change from the phone.
+        .Start => {
+            if s.phase != Phase.Idle { return .None }
+            let m = merged(rule, s)
+            // A field that only one side touched must come out as that side has it.
+            if s.by_here.done != s.by_there.done && m.done != (if s.by_here.done { s.here.done } else { s.there.done }) { n.broken = 1 }
+            if s.by_here.due != s.by_there.due && m.due != (if s.by_here.due { s.here.due } else { s.there.due }) { n.broken = 2 }
+            n.here = m
+            n.by_here = Touch { done: s.by_here.done && m.done != s.there.done, due: s.by_here.due && m.due != s.there.due }
+            n.by_there = Touch { done: false, due: false }
+            n.last = s.there
+            n.pending = .Some(m)
+            n.sending = m
+            n.phase = .Started
+        },
+        .Land => {
+            if s.phase != Phase.Started { return .None }
+            n.there = s.sending
+            n.phase = .Landed
+        },
+        .Finish => {
+            if s.phase != Phase.Landed { return .None }
+            // Changes made here while the push was running stay, and count as new.
+            n.last = s.sending
+            n.by_here = Touch { done: s.here.done != s.sending.done, due: s.here.due != s.sending.due }
+            if !n.by_here.done && !n.by_here.due && (n.here != n.there || n.here != n.last) { n.broken = 3 }
+            n = idle(n)
+            n.pending = .None
+        },
+        // Also stands for going offline.
+        .Crash => {
+            if s.phase == Phase.Idle { return .None }
+            n = idle(n)
+        },
+    }
+    // The push reads the reminder again first. If the phone changed it, the sync starts over.
+    if (a is .CheckThere | .DateThere | .RollThere) && s.phase != Phase.Idle { n = idle(n) }
+    .Some(n)
+}
+
+fn idle(s: World) -> World {
+    let n = s
+    n.phase = .Idle
+    n.sending = Copy2 { done: false, due: 0 }
+    n
+}
+
+fn first() -> World {
+    let c = Copy2 { done: false, due: 0 }
+    let none = Touch { done: false, due: false }
+    World { here: c, there: c, last: c, pending: .None, sending: c, phase: .Idle, here_newer: true, by_here: none, by_there: none, day: 0, broken: 0 }
+}
+
+const STEPS: [Step; 11] = [.CheckHere, .CheckThere, .DateHere, .DateThere, .Midnight, .RollHere, .RollThere, .Start, .Land, .Finish, .Crash]
+
+impl verify.Named<Step> for Sync {
+    fn action_name(_m: Self, a: Step) -> str { step_name(a) }
+}
+
+fn step_name(a: Step) -> str {
+    match a {
+        .CheckHere => "check here", .CheckThere => "check on phone", .DateHere => "date here", .DateThere => "date on phone",
+        .Midnight => "midnight", .RollHere => "this Mac rolls", .RollThere => "other Mac rolls",
+        .Start => "sync starts", .Land => "push lands", .Finish => "sync ends", .Crash => "app stops",
+    }
+}
+
+impl verify.Model<World, Step> for Sync {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(first()) }
+    fn actions(m: Self, s: World, mut out: Vec<Step>) {
+        if s.broken != 0 { return }
+        for a in STEPS { if take(m.rule, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: World, a: Step) -> Option<World> { take(m.rule, s, a) }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        let what = if s.broken == 1 { "a check was lost" } else if s.broken == 2 { "a date was lost" } else { "the copies differ after a sync" }
+        if s.broken != 0 { broken.push(verify.FailureId.invariant("sync", verify.FailureKind.Custom(what))) }
+    }
+}
+
+/// The number of states if the rule holds, or the shortest way to break it.
+fn explore(rule: Rule) -> (u64, str) {
+    let report = verify.spec<Sync, World, Step>(Sync { rule }).try_explore(.{ name: "sync" })
+    if report.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } { return (states, "") }
+    if report.verdict is verify.Proof.Violated { witness: verify.Witness.Trace { steps, .. }, .. } {
+        let names = ""
+        for a in steps { names.push(step_name(a)); names.push(", ") }
+        return (0, names)
+    }
+    (0, "not finished")
+}
+
+test "no order of events loses a check or a date" {
+    let (states, broken) = explore(.ByField)
+    assert broken == ""
+    assert states > 10_000
+}
+
+test "the original rule must fail" {
+    let (_, broken) = explore(.WholeItem)
+    assert broken.contains("check here") || broken.contains("date")
+    assert broken != "not finished"
+}
+
+test "forgetting what was pushed must fail" {
+    let (_, broken) = explore(.NoPending)
+    assert broken.contains("push lands")
+}

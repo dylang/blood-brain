@@ -1,0 +1,175 @@
+/// The private content check. A line that may hold private content is not saved, not sent to Reminders and never sent to Claude.
+/// It would rather hold a harmless line than let a number through. Links are checked too.
+/// This file needs human review before it is merged.
+namespace brain
+
+@derive(Eq)
+pub enum Held { Word(str), Phone, Account }
+
+/// Words that announce an account number.
+const OWNER_WORDS: str = " account accounts acct customer client policy member card iban "
+const FILLERS: str = " number no num nr id is ref code "
+
+/// Why a text is held, or None if it may be saved. `blocked` is the person's own list.
+pub fn held(text: str, blocked: Vec<str>) -> Option<Held> {
+    let all = words(text)
+    let line = " ${std.text.join(all, " ")} "
+    for w in blocked {
+        let parts = words(w)
+        if parts.is_empty() { continue }
+        // `#acmecorp` counts as Acme Corp.
+        if line.contains(" ${std.text.join(parts, " ")} ") || line.contains(" ${std.text.join(parts, "")} ") { return .Some(.Word(w.clone())) }
+    }
+    if named_account(all) { return .Some(.Account) }
+    held_number(text)
+}
+
+/// `account number 48213`, `acct 00-4821` or `customer AB48213`.
+priv fn named_account(all: Vec<str>) -> bool {
+    for i in 0..all.len() {
+        if !OWNER_WORDS.contains(" ${all[i]} ") { continue }
+        let at = i + 1
+        while at < all.len() && FILLERS.contains(" ${all[at]} ") { at += 1 }
+        let digits: u64 = 0
+        while at < all.len() && has_digit(all[at]) { digits += count_digits(all[at]); at += 1 }
+        if digits >= 5 { return true }
+    }
+    false
+}
+
+priv fn has_digit(w: str) -> bool { count_digits(w) > 0 }
+priv fn count_digits(w: str) -> u64 { let n: u64 = 0; for c: u32 in w.chars() { if c >= '0' && c <= '9' { n += 1 } }; n }
+
+/// A run of digits, and what stands between it and the one before.
+struct Run { len: u64, value: u64, gap: str }
+
+/// Digits in groups, up to the first thing that cannot be inside one number.
+priv fn held_number(text: str) -> Option<Held> {
+    let runs: Vec<Run> = []
+    let plus = false
+    let gap = ""
+    let len: u64 = 0
+    let value: u64 = 0
+    // One more, so the last number is judged too.
+    for c: u32 in "$text\n".chars() {
+        let d = digit_of(c)
+        if d is .Some(n) { len += 1; value = value.wrapping_mul(10).wrapping_add(n); continue }
+        if len > 0 { runs.push(Run { len, value, gap }); len = 0; value = 0; gap = "" }
+        let sep = separator(c)
+        if !sep.is_empty() && gap.len() + sep.len() <= 3 && (!runs.is_empty() || sep == "(") { gap.push(sep); continue }
+        if judge(runs, plus) is .Some(h) { return .Some(h) }
+        runs = []
+        gap = if sep == "(" { "(" } else { "" }
+        plus = c == '+' || c == 0xff0b
+    }
+    .None
+}
+
+/// Wide digits, as typed on some keyboards, count too.
+priv fn digit_of(c: u32) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 0xff10 && c <= 0xff19 { return .Some((c - 0xff10).to_u64()) }
+    .None
+}
+
+priv fn separator(c: u32) -> str {
+    if c == ' ' || c == 0xa0 || c == 0x202f || c == 0x2009 { return " " }
+    if c == '-' || (c >= 0x2010 && c <= 0x2015) || c == 0x2212 { return "-" }
+    if c == '.' { return "." }
+    if c == '/' { return "/" }
+    if c == '(' { return "(" }
+    if c == ')' { return ")" }
+    ""
+}
+
+priv fn judge(all: Vec<Run>, plus: bool) -> Option<Held> {
+    let runs = without_dates(all)
+    let total: u64 = 0
+    for r in runs { total += r.len }
+    if plus && total >= 8 && total <= 15 { return .Some(.Phone) }
+    for i in 0..runs.len() {
+        if shape(runs, i, [3, 3, 4]) { return .Some(.Phone) }
+        // 555-0142, but not 100 2026.
+        if shape(runs, i, [3, 4]) && (runs[i + 1].gap == "-" || runs[i + 1].gap == ".") { return .Some(.Phone) }
+        if shape(runs, i, [4, 4, 4]) || shape(runs, i, [4, 6, 5]) { return .Some(.Account) }
+        // Digits after a point are a fraction.
+        if runs[i].len >= 8 && !(i > 0 && runs[i].gap == ".") { return .Some(if runs[i].len == 10 || runs[i].len == 11 { .Phone } else { .Account }) }
+    }
+    // 020 7946 0958 and 01 23 45 67 89.
+    if runs.len() >= 2 && runs[0].len >= 2 && runs[0].value < tens(runs[0].len - 1) && total >= 9 && total <= 12 { return .Some(.Phone) }
+    .None
+}
+
+priv fn tens(n: u64) -> u64 { let out: u64 = 1; for _ in 0..n { if out < 1_000_000_000_000 { out *= 10 } }; out }
+
+priv fn shape(runs: Vec<Run>, at: u64, lens: Vec<u64>) -> bool {
+    if at + lens.len() > runs.len() { return false }
+    for i in 0..lens.len() { if runs[at + i].len != lens[i] { return false } }
+    true
+}
+
+/// 2026-12-29, 12/29/2026, 29.12.2026 and 20261229 are dates.
+priv fn without_dates(all: Vec<Run>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if i + 2 < all.len() && all[i + 1].gap == all[i + 2].gap && one_of(all[i + 1].gap, ["-", "/", "."]) {
+            let (a, b, c) = (all[i].clone(), all[i + 1].clone(), all[i + 2].clone())
+            let ends = is_year(a) && is_small(b, 31) && is_small(c, 31)
+            let starts = is_year(c) && is_small(a, 31) && is_small(b, 31)
+            if ends || starts { i += 3; continue }
+        }
+        let r = all[i].clone()
+        if !(r.len == 8 && r.value >= 19000101 && r.value <= 20991231 && r.value / 100 % 100 >= 1 && r.value / 100 % 100 <= 12 && r.value % 100 >= 1 && r.value % 100 <= 31) { out.push(r) }
+        i += 1
+    }
+    out
+}
+
+priv fn is_year(r: Run) -> bool { r.len == 4 && r.value >= 1900 && r.value <= 2099 }
+priv fn is_small(r: Run, most: u64) -> bool { r.len <= 2 && r.value >= 1 && r.value <= most }
+
+/// The words a change would add, if one of them is held. Text that was already saved is left alone.
+pub fn State.held_in(s: State, c: Change, blocked: Vec<str>) -> Option<Held> {
+    match c {
+        .ItemUpsert(x) => {
+            let tags = ""
+            for t in x.tags { tags.push(" ${t.slug}") }
+            if s.items.lookup(x.id) is .Some(old) {
+                let new = if old.clean_text != x.clean_text { x.clean_text.clone() } else { "" }
+                for t in x.tags { if !old.tags.contains(t) { new.push("\n${t.slug}") } }
+                return held(new, blocked)
+            }
+            held("${x.raw_text}\n${x.clean_text}\n$tags", blocked)
+        },
+        .EntityUpsert(e) => {
+            let before = if s.entities.lookup(entity_key(Tag { kind: e.kind, slug: e.slug.clone() })) is .Some(old) { entity_lines(old) } else { [] }
+            for l in entity_lines(e) { if !before.contains(l) && held(l, blocked) is .Some(h) { return .Some(h) } }
+            .None
+        },
+        .MeetingNotes(m) => if s.meetings.lookup(m.id) is .Some(old) && old.title == m.title { .None } else { held(m.title, blocked) },
+        .TagLink(x) => held(x.tag.slug, blocked),
+        .SyncBase(b) => {
+            let .Some(p) = b.pending else { return .None }
+            if s.items.lookup(b.id) is .Some(old) && old.clean_text == p.title { return .None }
+            held(p.title, blocked)
+        },
+        .ItemDone(_) | .ItemToday(_) | .ItemArchived(_) | .SuggestionResolve(_) | .DayRolled(_) | .TitleLost(_) => .None,
+    }
+}
+
+priv fn entity_lines(e: Entity) -> Vec<str> {
+    let out: Vec<str> = [e.name.clone(), e.role.clone(), e.slug.clone()]
+    for d in e.details { out.push("${d.label}: ${d.value}") }
+    out
+}
+
+/// One word or name on each line. Lines that start with `#` are notes.
+pub fn read_blocked(file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in file.replace("\r\n", "\n").split("\n") {
+        let w = trimmed(l)
+        if !w.is_empty() && !w.starts_with("#") && !words(w).is_empty() && !out.contains(w) { out.push(w) }
+    }
+    out
+}

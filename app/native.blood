@@ -1,0 +1,595 @@
+/// Apple's own text box, placed over a Blood window. Blood 0.0.25's field has no emoji, dictation
+/// or text replacement, so every place that takes typing uses me one.
+///
+/// Each box is an `NSTextView` inside an `NSScrollView`. It is its own delegate, and it keeps the
+/// keys the app wants in its instance variables until the main loop asks for them.
+namespace blood_brain
+
+/// Borrowed from AppKit. Only valid on the main thread.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Object { priv raw: u64 }
+
+@repr(transparent) @derive(Copy, Eq)
+pub struct Sel { priv raw: u64 }
+
+@repr(C) @derive(Copy)
+pub struct Frame { x: f64, y: f64, w: f64, h: f64 }
+
+@repr(C) @derive(Copy)
+pub struct Pair { x: f64 = 0.0, y: f64 = 0.0 }
+
+@repr(C) @derive(Copy, Eq)
+pub struct Span { at: u64, len: u64 }
+
+pub extern service Kit {
+    fn window(host: u64) -> Option<Object> = "blood_mac_nswindow"
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+    fn name_of(sel: Sel) -> std.ffi.CStr = "sel_getName"
+    fn sel(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn new_class(parent: Object, name: std.ffi.CStr, extra: u64) -> Option<Object> = "objc_allocateClassPair"
+    fn add_value(cls: Object, name: std.ffi.CStr, size: u64, log2_align: u8, types: std.ffi.CStr) -> bool = "class_addIvar"
+    fn add_method(cls: Object, sel: Sel, code: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn finish_class(cls: Object) = "objc_registerClassPair"
+    fn get_value(obj: Object, name: std.ffi.CStr, mut out: [u64]) -> u64 = "object_getInstanceVariable"
+    fn set_value(obj: Object, name: std.ffi.CStr, value: u64) -> u64 = "object_setInstanceVariable"
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(pool: u64) = "objc_autoreleasePoolPop"
+    fn release(obj: Object) = "objc_release"
+
+    @c_symbol("bb_box_key") fn key_fn() -> std.ffi.CFn<fn(Object, Sel, Option<Object>) -> bool>
+    @c_symbol("bb_box_command") fn command_fn() -> std.ffi.CFn<fn(Object, Sel, Option<Object>, Sel) -> bool>
+    @c_symbol("bb_box_changed") fn changed_fn() -> std.ffi.CFn<fn(Object, Sel, Option<Object>) -> ()>
+
+    @objc_class("NSTextView") fn text_view() -> Object
+    @objc_class("NSScrollView") fn scroll_view() -> Object
+    @objc_class("NSString") fn strings() -> Object
+    @objc_class("NSColor") fn colors() -> Object
+    @objc_class("NSFont") fn fonts() -> Object
+    @objc_class("NSApplication") fn apps() -> Object
+
+    @objc("alloc") fn alloc(cls: Object) -> Object
+    @objc("initWithFrame:") fn init(obj: Object, move at: Frame) -> Object
+    @objc("stringWithUTF8String:") fn string(cls: Object, text: std.ffi.CStr) -> Object
+    @objc("UTF8String") fn utf8(text: Object) -> std.ffi.CStr
+    @objc("string") fn text(view: Object) -> Object
+    @objc("setString:") fn set_text(view: Object, text: Object)
+    @objc("contentView") fn content(window: Object) -> Object
+    @objc("addSubview:") fn add(view: Object, child: Object)
+    @objc("removeFromSuperview") fn remove(view: Object)
+    @objc("setFrame:") fn set_frame(view: Object, move at: Frame)
+    @objc("setHidden:") fn hide(view: Object, hidden: bool)
+    @objc("frame") fn frame(view: Object) -> Frame
+    @objc("bounds") fn bounds(view: Object) -> Frame
+    @objc("isFlipped") fn flipped(view: Object) -> bool
+    @objc("setDocumentView:") fn hold(scroll: Object, view: Object)
+    @objc("setDrawsBackground:") fn fill(view: Object, on: bool)
+    @objc("setBorderType:") fn border(scroll: Object, kind: u64)
+    @objc("setHasVerticalScroller:") fn scroller(scroll: Object, on: bool)
+    @objc("setAutohidesScrollers:") fn hide_scroller(scroll: Object, on: bool)
+    @objc("scrollPoint:") fn scroll_to(view: Object, move at: Pair)
+    @objc("setFont:") fn set_font(view: Object, font: Object)
+    @objc("systemFontOfSize:") fn font(cls: Object, size: f64) -> Object
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(cls: Object, r: f64, g: f64, b: f64, a: f64) -> Object
+    @objc("setTextColor:") fn ink(view: Object, color: Object)
+    @objc("setInsertionPointColor:") fn caret_ink(view: Object, color: Object)
+    @objc("setRichText:") fn rich(view: Object, on: bool)
+    @objc("setImportsGraphics:") fn pictures(view: Object, on: bool)
+    @objc("setAllowsUndo:") fn undo(view: Object, on: bool)
+    @objc("setAutomaticQuoteSubstitutionEnabled:") fn quotes(view: Object, on: bool)
+    @objc("setAutomaticDashSubstitutionEnabled:") fn dashes(view: Object, on: bool)
+    @objc("setAutomaticSpellingCorrectionEnabled:") fn autocorrect(view: Object, on: bool)
+    @objc("setTextContainerInset:") fn inset(view: Object, move by: Pair)
+    @objc("textContainer") fn container(view: Object) -> Object
+    @objc("setLineFragmentPadding:") fn padding(container: Object, pt: f64)
+    @objc("setWidthTracksTextView:") fn track_width(container: Object, on: bool)
+    @objc("setVerticallyResizable:") fn grows_down(view: Object, on: bool)
+    @objc("setHorizontallyResizable:") fn grows_across(view: Object, on: bool)
+    @objc("setDelegate:") fn delegate(view: Object, to: Object)
+    @objc("setAccessibilityLabel:") fn label(view: Object, text: Object)
+    @objc("layoutManager") fn layout(view: Object) -> Object
+    @objc("ensureLayoutForTextContainer:") fn lay_out(layout: Object, container: Object)
+    @objc("usedRectForTextContainer:") fn used(layout: Object, container: Object) -> Frame
+    @objc("selectedRange") fn selected(view: Object) -> Span
+    @objc("setSelectedRange:") fn select(view: Object, move at: Span)
+    @objc("hasMarkedText") fn composing(view: Object) -> bool
+    @objc("window") fn window_of(view: Object) -> Option<Object>
+    @objc("firstResponder") fn responder(window: Object) -> Option<Object>
+    @objc("makeFirstResponder:") fn focus(window: Object, view: Option<Object>) -> bool
+    @objc("sharedApplication") fn app(cls: Object) -> Object
+    @objc("currentEvent") fn event(app: Object) -> Option<Object>
+    @objc("modifierFlags") fn mods(event: Object) -> u64
+    @objc("keyCode") fn code(event: Object) -> u16
+    @objc("charactersIgnoringModifiers") fn chars(event: Object) -> Option<Object>
+
+    @objc("isKindOfClass:") fn is_a(obj: Object, cls: Object) -> bool
+    @objc("undoManager") fn undo_manager(view: Object) -> Option<Object>
+    @objc("removeAllActions") fn forget(undo: Object)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Object, on: bool)
+    @objc("makeKeyAndOrderFront:") fn front(window: Object, sender: Option<Object>)
+}
+
+const SHIFT: u64 = 1 << 17
+const CTRL: u64 = 1 << 18
+const ALT: u64 = 1 << 19
+const CMD: u64 = 1 << 20
+
+/// Keys the box hands to the app instead of typing them. Command keys use their own character.
+pub const ENTER: u64 = 1
+pub const CMD_ENTER: u64 = 2
+pub const TAB: u64 = 3
+pub const ESC: u64 = 4
+pub const UP: u64 = 5
+pub const DOWN: u64 = 6
+pub const BACK_TAB: u64 = 7
+
+/// While a list of suggestions is open the arrows belong to the list.
+pub const GRAB_ARROWS: u64 = 1
+
+const NOT_FOUND: u64 = 0x7FFF_FFFF_FFFF_FFFF
+const HEARD: u64 = 0x4002
+
+priv fn read(me: Object, name: std.ffi.CStr) -> u64 needs { Kit } {
+    let out: [u64; 1] = [0]
+    let _ = Kit.get_value(me, name, mut out)
+    out[0]
+}
+
+/// Keeps up to eight keys, oldest in the low byte, and wakes the main loop.
+priv fn heard(me: Object, key: u64) needs { Kit } {
+    if key != 0 {
+        let keys = read(me, c"_keys")
+        let at: u64 = 0
+        while at < 64 && (keys >> at) & 255 != 0 { at += 8 }
+        if at < 64 { let _ = Kit.set_value(me, c"_keys", keys | (key << at)) }
+        // What was typed when Enter or Tab was pressed, so quick typing after it does not count as before it.
+        if (key == ENTER || key == CMD_ENTER || key == TAB) && read(me, c"_cut") == 0 {
+            let _ = Kit.set_value(me, c"_cut", Kit.selected(me).at + 1)
+        }
+    }
+    let _ = Kit.post(read(me, c"_host"), HEARD, 0, 0, 0)
+}
+
+@c_fn("bb_box_changed")
+pub fn box_changed(me: Object, _cmd: Sel, note: Option<Object>) {
+    provide { Kit } { heard(me, 0) }
+}
+
+@c_fn("bb_box_command")
+pub fn box_command(me: Object, _cmd: Sel, view: Option<Object>, sel: Sel) -> bool {
+    provide { Kit } {
+        let name = Kit.name_of(sel).to_str() ?? ""
+        let shift = if Kit.event(Kit.app(Kit.apps())) is .Some(e) { Kit.mods(e) & (SHIFT | ALT) != 0 } else { false }
+        let arrows = read(me, c"_grab") & GRAB_ARROWS != 0
+        let key: u64 = match name {
+            "insertNewline:" => if shift { 0 } else { ENTER }
+            "insertTab:" => TAB
+            "insertBacktab:" => BACK_TAB
+            "cancelOperation:" => ESC
+            "moveUp:" => if arrows { UP } else { 0 }
+            "moveDown:" => if arrows { DOWN } else { 0 }
+            _ => 0
+        }
+        if key != 0 { heard(me, key) }
+        key != 0
+    }
+}
+
+@c_fn("bb_box_key")
+pub fn box_key(me: Object, _cmd: Sel, event: Option<Object>) -> bool {
+    provide { Kit } {
+        let .Some(e) = event else { return false }
+        let .Some(window) = Kit.window_of(me) else { return false }
+        if Kit.responder(window) != .Some(me) || Kit.mods(e) & (CMD | CTRL | ALT) != CMD { return false }
+        let .Some(chars) = Kit.chars(e) else { return false }
+        let bytes = std.bytes.of_str(Kit.utf8(chars).to_str() ?? "")
+        if bytes.len() != 1 { return false }
+        let ch = bytes[0].to_u64()
+        let key: u64 = match ch {
+            13 | 3 => CMD_ENTER
+            'k' | 't' | 'f' | '/' | '[' | ']' | '1' | '2' | '3' | '4' | '5' => ch
+            _ => 0
+        }
+        if key != 0 { heard(me, key) }
+        key != 0
+    }
+}
+
+/// Where a box should be and what it should hold.
+pub struct Want {
+    id: u32
+    host: u64
+    at: ui.Rect
+    clip: ui.Rect
+    label: str
+    text: str
+    caret: u64
+    grab: u64 = 0
+    size: f32 = 16.0
+}
+
+/// What happened in a box since the last turn.
+@derive(Eq)
+pub struct Heard {
+    id: u32
+    host: u64 = 0
+    text: str
+    /// Set when Enter or Tab was pressed: the part of the text typed after it.
+    rest: str = ""
+    caret: u64 = 0
+    keys: u64 = 0
+    height: f32 = 0.0
+    focused: bool = false
+    composing: bool = false
+}
+
+priv struct Held {
+    id: u32
+    host: u64
+    scroll: Object
+    view: Object
+    /// What the box held when it was last read or written.
+    known: str = ""
+    at: ui.Rect
+    clip: ui.Rect
+    /// How tall the window was. AppKit counts from the bottom, so a taller window moves the box.
+    room: f64 = 0.0
+}
+
+pub struct Boxes {
+    cls: Option<Object> = .None
+    held: Vec<Held> = []
+}
+
+/// The box class, made once. `None` if AppKit refuses it; the app then keeps Blood's own field.
+priv fn make_class() -> Option<Object> needs { Kit } {
+    let .Some(cls) = Kit.new_class(Kit.text_view(), c"BloodBrainBox", 0) else { return .None }
+    let ok = Kit.add_value(cls, c"_host", 8, 3, c"Q") && Kit.add_value(cls, c"_keys", 8, 3, c"Q")
+        && Kit.add_value(cls, c"_grab", 8, 3, c"Q") && Kit.add_value(cls, c"_cut", 8, 3, c"Q")
+        && Kit.add_method(cls, Kit.sel(c"performKeyEquivalent:"), Kit.key_fn().raw(), c"B@:@")
+        && Kit.add_method(cls, Kit.sel(c"textView:doCommandBySelector:"), Kit.command_fn().raw(), c"B@:@:")
+        && Kit.add_method(cls, Kit.sel(c"textDidChange:"), Kit.changed_fn().raw(), c"v@:@")
+        && Kit.add_method(cls, Kit.sel(c"textViewDidChangeSelection:"), Kit.changed_fn().raw(), c"v@:@")
+    if !ok { return .None }
+    Kit.finish_class(cls)
+    .Some(cls)
+}
+
+priv fn rect(r: ui.Rect) -> Frame { Frame { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() } }
+
+priv fn string(text: str) -> Object needs { Kit } {
+    provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => c"" }
+        Kit.string(Kit.strings(), c)
+    }
+}
+
+/// UTF-16 length of the first `bytes` bytes of `text`, which is how AppKit counts.
+pub fn units(text: str, bytes: u64) -> u64 {
+    let n: u64 = 0
+    let all = std.bytes.of_str(text)
+    for i in 0..std.num.min(bytes, all.len()) {
+        let b = all[i]
+        if b & 0xC0 != 0x80 { n += if b >= 0xF0 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// The byte where UTF-16 unit `at` starts.
+pub fn byte_at(text: str, at: u64) -> u64 {
+    let n: u64 = 0
+    let all = std.bytes.of_str(text)
+    for i in 0..all.len() {
+        let b = all[i]
+        if b & 0xC0 != 0x80 {
+            if n >= at { return i }
+            n += if b >= 0xF0 { 2 } else { 1 }
+        }
+    }
+    text.len()
+}
+
+priv fn make(cls: Object, w: Want, content: Object) -> Held needs { Kit } {
+    let view = Kit.init(Kit.alloc(cls), rect(w.at))
+    let scroll = Kit.init(Kit.alloc(Kit.scroll_view()), rect(w.at))
+    let _ = Kit.set_value(view, c"_host", w.host)
+    Kit.rich(view, false); Kit.pictures(view, false); Kit.undo(view, true)
+    Kit.quotes(view, false); Kit.dashes(view, false); Kit.autocorrect(view, false)
+    Kit.fill(view, false); Kit.fill(scroll, false); Kit.border(scroll, 0)
+    Kit.scroller(scroll, true); Kit.hide_scroller(scroll, true)
+    Kit.inset(view, Pair {})
+    Kit.padding(Kit.container(view), 0.0); Kit.track_width(Kit.container(view), true)
+    Kit.grows_down(view, true); Kit.grows_across(view, false)
+    Kit.set_font(view, Kit.font(Kit.fonts(), w.size.to_f64()))
+    Kit.ink(view, Kit.color(Kit.colors(), 1.0, 0.965, 0.929, 1.0))
+    Kit.caret_ink(view, Kit.color(Kit.colors(), 1.0, 0.314, 0.365, 1.0))
+    Kit.label(view, string(w.label))
+    Kit.delegate(view, view)
+    Kit.hold(scroll, view)
+    Kit.add(content, scroll)
+    Held { id: w.id, host: w.host, scroll, view, at: ui.Rect.zero(), clip: ui.Rect.zero() }
+}
+
+/// Puts the visible part of a box at `w.at`, cut off where its scroll area ends.
+priv fn place(h: Held, w: Want, content: Object) needs { Kit } {
+    let none = w.clip.w <= 0.0 && w.clip.h <= 0.0
+    let top = if none { w.at.y } else { std.num.max(w.at.y, w.clip.y) }
+    let end = if none { w.at.bottom() } else { std.num.min(w.at.bottom(), w.clip.bottom()) }
+    let tall = std.num.max(end - top, 0.0)
+    let y = if Kit.flipped(content) { top.to_f64() } else { Kit.bounds(content).h - top.to_f64() - tall.to_f64() }
+    Kit.set_frame(h.scroll, Frame { x: w.at.x.to_f64(), y, w: w.at.w.to_f64(), h: tall.to_f64() })
+    if top > w.at.y { Kit.scroll_to(h.view, Pair { y: (top - w.at.y).to_f64() }) }
+}
+
+priv fn put_text(h: Held, w: Want) needs { Kit } {
+    Kit.set_text(h.view, string(w.text))
+    // Undo must not bring back text from before, such as a line that is already saved.
+    if Kit.undo_manager(h.view) is .Some(u) { Kit.forget(u) }
+    Kit.select(h.view, Span { at: units(w.text, w.caret), len: 0 })
+}
+
+/// Makes the boxes match `wants`. Boxes no longer wanted are removed.
+pub fn Boxes.show(mut b: Boxes, wants: [Want]) needs { Kit } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    if b.cls is .None { b.cls = make_class() }
+    let .Some(cls) = b.cls else { return }
+    let i: u64 = 0
+    while i < b.held.len() {
+        let id = b.held[i].id
+        let host = b.held[i].host
+        if wants.any(|w| w.id == id && w.host == host) { i += 1; continue }
+        if b.held.try_remove(i) is .Some(gone) { drop_box(gone) }
+    }
+    for w in wants {
+        let .Some(window) = Kit.window(w.host) else { continue }
+        let content = Kit.content(window)
+        let ix: u64 = 0
+        while ix < b.held.len() && !(b.held[ix].id == w.id && b.held[ix].host == w.host) { ix += 1 }
+        if ix == b.held.len() { b.held.push(make(cls, w, content)) }
+        let room = Kit.bounds(content).h
+        if b.held[ix].at != w.at || b.held[ix].clip != w.clip || b.held[ix].room != room { place(b.held[ix], w, content); b.held[ix].at = w.at; b.held[ix].clip = w.clip; b.held[ix].room = room }
+        let _ = Kit.set_value(b.held[ix].view, c"_grab", w.grab)
+        if b.held[ix].known != w.text && !Kit.composing(b.held[ix].view) { put_text(b.held[ix], w); b.held[ix].known = w.text.clone() }
+    }
+}
+
+/// How far the worst box is from where it was drawn, in points.
+pub fn Boxes.off(b: Boxes, wants: [Want]) -> f32 needs { Kit } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let worst: f64 = 0.0
+    for w in wants {
+        let .Some(window) = Kit.window(w.host) else { continue }
+        let room = Kit.bounds(Kit.content(window)).h
+        for h in b.held {
+            if h.id != w.id || h.host != w.host || (w.clip.h > 0.0 && (w.clip.y > w.at.y || w.clip.bottom() < w.at.bottom())) { continue }
+            let f = Kit.frame(h.scroll)
+            worst = std.num.max(worst, std.num.max(std.f64.abs(room - f.y - f.h - w.at.y.to_f64()), std.f64.abs(f.x - w.at.x.to_f64())))
+        }
+    }
+    worst.to_f32()
+}
+
+/// Gives the keyboard to a box, or with 0 back to the window. False if the box is not there yet.
+pub fn Boxes.focus(b: Boxes, host: u64, id: u32) -> bool needs { Kit } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let .Some(window) = Kit.window(host) else { return false }
+    if id == 0 {
+        for h in b.held { if h.host == host && Kit.responder(window) == .Some(h.view) { let _ = Kit.focus(window, .None) } }
+        return true
+    }
+    for h in b.held {
+        if h.host != host || h.id != id { continue }
+        if Kit.responder(window) != .Some(h.view) { let _ = Kit.focus(window, .Some(h.view)) }
+        return true
+    }
+    false
+}
+
+priv fn drop_box(h: Held) needs { Kit } {
+    if Kit.window(h.host) is .Some(window) && Kit.responder(window) == .Some(h.view) { let _ = Kit.focus(window, .None) }
+    Kit.remove(h.scroll)
+    Kit.release(h.view)
+    Kit.release(h.scroll)
+}
+
+/// What each box holds now, and the keys it caught. The keys are handed over once.
+pub fn Boxes.hear(mut b: Boxes) -> Vec<Heard> needs { Kit } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let out: Vec<Heard> = []
+    for i in 0..b.held.len() {
+        let all = Kit.utf8(Kit.text(b.held[i].view)).to_str() ?? ""
+        b.held[i].known = all.clone()
+        let keys = read(b.held[i].view, c"_keys")
+        let cut = read(b.held[i].view, c"_cut")
+        let _ = Kit.set_value(b.held[i].view, c"_keys", 0)
+        let _ = Kit.set_value(b.held[i].view, c"_cut", 0)
+        // Text typed after the key counts as later only when the key came at the end.
+        let caret = byte_at(all, Kit.selected(b.held[i].view).at)
+        let split = if cut > 0 { byte_at(all, cut - 1) } else { all.len() }
+        let late = cut > 0 && caret == all.len() && split < all.len()
+        let layout = Kit.layout(b.held[i].view)
+        Kit.lay_out(layout, Kit.container(b.held[i].view))
+        let focused = if Kit.window(b.held[i].host) is .Some(window) { Kit.responder(window) == .Some(b.held[i].view) } else { false }
+        out.push(Heard {
+            id: b.held[i].id, host: b.held[i].host, keys, focused, caret, composing: Kit.composing(b.held[i].view)
+            text: if late { all[0..split].clone() } else { all.clone() }
+            rest: if late { all[split..all.len()].clone() } else { "" }
+            height: Kit.used(layout, Kit.container(b.held[i].view)).h.to_f32()
+        })
+    }
+    out
+}
+
+/// The rest of what the app needs from the Mac: the clipboard, links, display settings, the menu bar icon and shortcuts.
+pub extern service Mac {
+    @objc_class("NSPasteboard") fn boards() -> Object
+    @objc("generalPasteboard") fn board(cls: Object) -> Object
+    @objc("clearContents") fn clear(board: Object) -> i64
+    @objc("setString:forType:") fn put(board: Object, text: Object, kind: Object) -> bool
+
+    @objc_class("NSWorkspace") fn spaces() -> Object
+    @objc("sharedWorkspace") fn space(cls: Object) -> Object
+    @objc("openURL:") fn open(space: Object, url: Object) -> bool
+    @objc_class("NSURL") fn urls() -> Object
+    @objc("URLWithString:") fn url(cls: Object, text: Object) -> Option<Object>
+    @objc("accessibilityDisplayShouldReduceMotion") fn less_motion(space: Object) -> bool
+    @objc("accessibilityDisplayShouldReduceTransparency") fn less_glass(space: Object) -> bool
+    @objc("accessibilityDisplayShouldIncreaseContrast") fn more_contrast(space: Object) -> bool
+
+    fn system_keys(mut out: [u64]) -> i32 = "CopySymbolicHotKeys"
+    @objc("count") fn count(list: Object) -> u64
+    @objc("objectAtIndex:") fn nth(list: Object, i: u64) -> Object
+    @objc("objectForKey:") fn value(map: Object, key: Object) -> Option<Object>
+    @objc("intValue") fn int(n: Object) -> i32
+
+    @objc_class("NSObject") fn plain() -> Object
+    @objc_class("NSDate") fn dates() -> Object
+    @objc("dateWithTimeIntervalSinceNow:") fn from_now(cls: Object, secs: f64) -> Object
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next(app: Object, mask: u64, until: Object, mode: Object, take: bool) -> Option<Object>
+    @objc("init") fn start(obj: Object) -> Object
+    @c_symbol("bb_hand_open") fn open_fn() -> std.ffi.CFn<fn(Object, Sel, Option<Object>) -> ()>
+    @c_symbol("bb_hand_dock") fn dock_fn() -> std.ffi.CFn<fn(Object, Sel, Option<Object>, Option<Object>) -> ()>
+    @objc_class("NSAppleEventManager") fn managers() -> Object
+    @objc("sharedAppleEventManager") fn manager(cls: Object) -> Object
+    @objc("setEventHandler:andSelector:forEventClass:andEventID:") fn on_event(manager: Object, target: Object, sel: Sel, class: u32, id: u32)
+    fn retain(obj: Object) -> Object = "objc_retain"
+    @objc_class("NSStatusBar") fn bars() -> Object
+    @objc("systemStatusBar") fn bar(cls: Object) -> Object
+    @objc("statusItemWithLength:") fn item(bar: Object, width: f64) -> Object
+    @objc("button") fn button(item: Object) -> Option<Object>
+    @objc_class("NSImage") fn images() -> Object
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(cls: Object, name: Object, about: Object) -> Option<Object>
+    @objc("setImage:") fn set_image(button: Object, image: Object)
+    @objc("setTarget:") fn target(button: Object, to: Object)
+    @objc("setAction:") fn action(button: Object, sel: Sel)
+    @objc("setToolTip:") fn tip(button: Object, text: Object)
+}
+
+/// Two versions: Markdown as plain text, and formatted text for apps that take it.
+pub fn copy_out(c: brain.Copied) needs { Kit, Mac } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let board = Mac.board(Mac.boards())
+    let _ = Mac.clear(board)
+    let _ = Mac.put(board, string(c.md), string("public.utf8-plain-text"))
+    let _ = Mac.put(board, string(c.html), string("public.html"))
+}
+
+/// Web links only. `brain.spans` never makes another kind.
+pub fn open_link(url: str) -> bool needs { Kit, Mac } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    if !url.starts_with("https://") && !url.starts_with("http://") && url != KEYBOARD_SETTINGS && url != PRIVACY_CALENDARS && url != PRIVACY_REMINDERS { return false }
+    let .Some(u) = Mac.url(Mac.urls(), string(url)) else { return false }
+    Mac.open(Mac.space(Mac.spaces()), u)
+}
+
+pub const KEYBOARD_SETTINGS: str = "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"
+
+/// What the person chose in System Settings > Accessibility > Display.
+@derive(Copy, Eq)
+pub struct Look { pub calm: bool = false, pub solid: bool = false, pub contrast: bool = false }
+
+pub fn read_look() -> Look needs { Kit, Mac } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let s = Mac.space(Mac.spaces())
+    Look { calm: Mac.less_motion(s), solid: Mac.less_glass(s), contrast: Mac.more_contrast(s) }
+}
+
+const SPACE_KEY: i32 = 49
+const CTRL_OPTION: i32 = 0x1800
+
+/// True when macOS itself uses Control Option Space. It then never reaches the app, though registering it reports success.
+pub fn shortcut_taken() -> bool needs { Kit, Mac } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let out: [u64; 1] = [0]
+    if Mac.system_keys(mut out) != 0 || out[0] == 0 { return false }
+    let list = Object { raw: out[0] }
+    defer Kit.release(list)
+    for i in 0..Mac.count(list) {
+        let k = Mac.nth(list, i)
+        if number(k, "kHISymbolicHotKeyEnabled") == 1 && number(k, "kHISymbolicHotKeyCode") == SPACE_KEY && number(k, "kHISymbolicHotKeyModifiers") == CTRL_OPTION { return true }
+    }
+    false
+}
+
+priv fn number(map: Object, key: str) -> i32 needs { Kit, Mac } {
+    if Mac.value(map, string(key)) is .Some(n) { Mac.int(n) } else { -1 }
+}
+
+@c_fn("bb_hand_open")
+pub fn hand_open(me: Object, _cmd: Sel, sender: Option<Object>) {
+    provide { Kit } {
+        let _ = Kit.set_value(me, c"_hit", 1)
+        let _ = Kit.post(read(me, c"_host"), HEARD, 0, 0, 0)
+    }
+}
+
+/// A click on the Dock icon. Blood hears of it but does not pass it on.
+@c_fn("bb_hand_dock")
+pub fn hand_dock(me: Object, _cmd: Sel, event: Option<Object>, reply: Option<Object>) {
+    provide { Kit } {
+        let _ = Kit.set_value(me, c"_hit", 2)
+        let _ = Kit.post(read(me, c"_host"), HEARD, 0, 0, 0)
+    }
+}
+
+/// The menu bar icon and the Dock icon. The first opens the panel even when the shortcut does not.
+pub struct Hand { priv obj: Option<Object> = .None }
+
+pub fn Hand.show(mut h: Hand, host: u64) needs { Kit, Mac } {
+    if h.obj is .Some(_) { return }
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let .Some(cls) = Kit.new_class(Mac.plain(), c"BloodBrainHand", 0) else { return }
+    if !Kit.add_value(cls, c"_host", 8, 3, c"Q") || !Kit.add_value(cls, c"_hit", 8, 3, c"Q") { return }
+    if !Kit.add_method(cls, Kit.sel(c"open:"), Mac.open_fn().raw(), c"v@:@") { return }
+    if !Kit.add_method(cls, Kit.sel(c"reopen:reply:"), Mac.dock_fn().raw(), c"v@:@@") { return }
+    Kit.finish_class(cls)
+    let me = Mac.start(Kit.alloc(cls))
+    let _ = Kit.set_value(me, c"_host", host)
+    // 'aevt' 'rapp', the standard reopen event.
+    Mac.on_event(Mac.manager(Mac.managers()), me, Kit.sel(c"reopen:reply:"), 0x61657674, 0x72617070)
+    let item = Mac.retain(Mac.item(Mac.bar(Mac.bars()), -2.0))
+    let .Some(button) = Mac.button(item) else { return }
+    if Mac.symbol(Mac.images(), string("brain"), string("Blood Brain")) is .Some(image) { Mac.set_image(button, image) }
+    Mac.tip(button, string("Blood Brain: open the panel"))
+    Mac.target(button, me)
+    Mac.action(button, Kit.sel(c"open:"))
+    h.obj = .Some(me)
+}
+
+/// What was clicked since the last turn.
+pub fn Hand.hit(h: Hand) -> Option<Msg> needs { Kit } {
+    let .Some(me) = h.obj else { return .None }
+    let on = read(me, c"_hit")
+    if on != 0 { let _ = Kit.set_value(me, c"_hit", 0) }
+    if on == 1 { .Some(.Panel) } else if on == 2 { .Some(.ShowMain) } else { .None }
+}
+
+/// Sleeps until macOS has something for the app, or for half a second. The event stays in line for Blood to take.
+/// With two windows Blood wakes 60 times a second even when nothing happens. This keeps an idle app at rest.
+pub fn rest() -> bool needs { Kit, Mac } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    Mac.next(Kit.app(Kit.apps()), 0xFFFF_FFFF_FFFF_FFFF, Mac.from_now(Mac.dates(), 0.5), string("kCFRunLoopDefaultMode"), false) is .Some(_)
+}
+
+/// Makes a window the one that hears the keyboard, without bringing the whole app forward.
+pub fn give_keys(host: u64) needs { Kit } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    if Kit.window(host) is .Some(w) { Kit.front(w, .None) }
+}
+
+pub fn bring_front(host: u64) needs { Kit } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    Kit.activate(Kit.app(Kit.apps()), true)
+    if Kit.window(host) is .Some(w) { Kit.front(w, .None) }
+}

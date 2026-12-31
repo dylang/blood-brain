@@ -1,0 +1,125 @@
+/// The background half. It owns the vault, so a slow disk never holds up typing.
+namespace blood_brain
+
+pub enum Job {
+    Save { ticket: u64, changes: Vec<brain.Change>, now: i64 }
+    /// Midnight, wake and focus: start the new day if there is one, and take in edits made in another editor.
+    Look { now: i64 }
+    /// The morning review of this day is over.
+    Reviewed { day: str }
+    KeepLinks { links: Links }
+    Stop
+}
+
+pub enum Done {
+    Ready { state: brain.State, reviewed: str, links: Links, blocked: Vec<str> }
+    /// The list of blocked words, read again.
+    Blocked { list: Vec<str> }
+    /// The answer to a read of the Reminders list, and the items whose push landed.
+    Listed { ticket: u64, list: str, found: Vec<brain.Remote>, why: Option<blood_link.Why> }
+    Landed { ticket: u64, ids: Vec<str>, why: Option<blood_link.Why> }
+    /// The answer to an errand outside the app.
+    Back { ticket: u64, report: blood_link.Report, events: Vec<brain.Event> }
+    /// Entries now on disk. `ticket` is 0 when nobody asked for them.
+    News { ticket: u64, entries: Vec<brain.Entry> }
+    Failed { ticket: u64, why: str }
+    /// Things to tell the person. They replace the ones from before.
+    Notices { lines: Vec<str> }
+}
+
+shareable extern service Wake { fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event" }
+
+/// The line to the window. `host` is 0 until there is one.
+pub struct Line { pub jobs: std.sync.Channel<Job>, pub done: std.sync.Channel<Done>, pub near: std.sync.Channel<Errand>, pub far: std.sync.Channel<Errand>, pub host: std.sync.Atomic<u64> }
+
+pub fn Line.new() -> Line { Line { jobs: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Done>(), near: std.sync.Channel.unbounded<Errand>(), far: std.sync.Channel.unbounded<Errand>(), host: std.sync.Atomic.new(0) } }
+
+fn tell(line: Line, move d: Done) needs { Wake } {
+    let _ = line.done.send(move d)
+    let host = line.host.load(.Acquire)
+    if host != 0 { let _ = Wake.post(host, HEARD, 0, 0, 0) }
+}
+
+priv fn reviewed_path(dir: str) -> str { "$dir/.index/reviewed" }
+
+/// Runs until it is told to stop. Every save is flushed to disk before the window hears of it.
+pub fn work(dir: str, sample: bool, line: Line) needs { std.sys.Fs, std.sys.Clock, Wake } {
+    try {
+        let lock = lock_vault(dir)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let now = now_ms()
+        let v = Vault.open(dir, "mac", local_zone())?
+        v.roll(now)?
+        if sample { v.save(sample_changes(v.state, now, v.zone), now)?; if v.state.items.len() > 0 && !std.sys.Fs.exists(reviewed_path(dir))? { keep_reviewed(dir, v.state.rolled_to)? } }
+        v.fresh = []
+        let reviewed = if std.sys.Fs.exists(reviewed_path(dir))? { std.text.from_utf8(std.sys.Fs.read(reviewed_path(dir))?) ?? "" } else { "" }
+        let links = read_links(dir)
+        if sample && !std.sys.Fs.exists("$dir/$SAMPLE_FILE")? { std.sys.Fs.write_durable("$dir/$SAMPLE_FILE", std.bytes.of_str(sample_file(v.zone, now)).view_of(), .Ordered)? }
+        if sample && !std.sys.Fs.exists("$dir/$BLOCKED_FILE")? { std.sys.Fs.write_durable("$dir/$BLOCKED_FILE", std.bytes.of_str(BLOCKED_START).view_of(), .Ordered)? }
+        tell(line, .Ready { state: v.state.clone(), reviewed, links, blocked: v.blocked.clone() })
+        settle(mut v, now, line)
+        serve(mut v, dir, line)
+    } catch {
+        VaultError.Busy => tell(line, .Notices { lines: ["Another copy of Blood Brain has these notes open. Close it, then open this one again."] }),
+        VaultError.NewerLog => tell(line, .Notices { lines: ["A newer version wrote these notes. Update Blood Brain first. Nothing was changed."] }),
+        _ => tell(line, .Notices { lines: ["Your notes could not be opened from $dir. Nothing was changed."] }),
+    }
+}
+
+priv fn keep_reviewed(dir: str, day: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/.index")?
+    std.sys.Fs.write_durable(reviewed_path(dir), std.bytes.of_str(day).view_of(), .Ordered)?
+}
+
+priv fn links_path(dir: str) -> str { "$dir/connections.json" }
+
+/// A file that cannot be read means the first choices again. Nothing in it is a note.
+fn read_links(dir: str) -> Links needs { std.sys.Fs } {
+    try { std.json.decode<Links>(std.text.from_utf8(std.sys.Fs.read(links_path(dir))?)?)? } catch { _ => Links {} }
+}
+
+priv fn serve(mut v: Vault, dir: str, line: Line) needs { std.sys.Fs, Wake } {
+    let behind: Option<i64> = .None
+    loop {
+        // The index and the Markdown wait until nothing is left to save.
+        if behind is .Some(now) && line.jobs.len() == 0 { settle(mut v, now, line); behind = .None }
+        let job = line.jobs.recv() ?? return
+        match move job {
+            .Save { ticket, changes, now } => {
+                let why = try { v.save(changes, now)?; "" } catch { VaultError.Held => "It looks like it has private content.", _ => "That could not be written to disk." }
+                if why.is_empty() { news(mut v, ticket, line); behind = .Some(now) } else { tell(line, .Failed { ticket, why }) }
+            },
+            .Look { now } => {
+                let old = v.blocked.clone()
+                v.read_blocked()
+                if v.blocked != old { tell(line, .Blocked { list: v.blocked.clone() }) }
+                try { v.roll(now)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The new day could not be written to disk." }) }
+                news(mut v, 0, line)
+                behind = .Some(now)
+            },
+            .Reviewed { day } => { try { keep_reviewed(dir, day)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The review will be shown again today, because the disk refused to remember it." }) } },
+            .KeepLinks { links } => { try { std.sys.Fs.write_durable(links_path(dir), std.bytes.of_str(std.json.encode(links)).view_of(), .Ordered)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The disk refused to remember your choice in Connections." }) } },
+            .Stop => {
+                if behind is .Some(now) { settle(mut v, now, line) }
+                return
+            },
+        }
+    }
+}
+
+priv fn news(mut v: Vault, ticket: u64, line: Line) needs { Wake } {
+    if v.fresh.is_empty() && ticket == 0 { return }
+    tell(line, .News { ticket, entries: std.mem.take(mut v.fresh) })
+}
+
+priv fn settle(mut v: Vault, now: i64, line: Line) needs { std.sys.Fs, Wake } {
+    let lines: Vec<str> = []
+    try { v.settle(now)? } catch { _ => lines.push("Saved, but the Markdown files could not be updated.") }
+    news(mut v, 0, line)
+    if !v.search_ok { lines.push("Saved, but search could not be updated.") }
+    if !v.bad.is_empty() { lines.push("${v.bad.len()} saved lines cannot be read, first in ${v.bad[0].file} line ${v.bad[0].line}. The Markdown files are left alone until that is fixed.") }
+    for f in v.set_aside { lines.push("A save was cut short before it was confirmed. What is left of it is in oplog/$f") }
+    if !v.blocked_ok { lines.push("$BLOCKED_FILE cannot be read, so the last list you had still counts.") }
+    for c in v.conflicts { lines.push(if c.why == brain.Unclear.Held { "Your edit to ${c.path} looks like it has private content, so it was not taken in. Your file is kept. Change it there, or remove the line." } else {"Your edit to ${c.path} was not clear. Your file is kept, and the app's version is beside it." }) }
+    tell(line, .Notices { lines })
+}

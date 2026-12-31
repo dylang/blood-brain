@@ -1,0 +1,71 @@
+namespace brain
+
+test "day plan never overlaps, never moves an item earlier and keeps order" {
+    let seed: u64 = 7
+    for _ in 0..2000 {
+        let cards: Vec<Card> = []
+        let minute: u64 = 0
+        for _ in 0..seed % 9 {
+            seed = std.hash.xxh64(std.bytes.of_str("$seed").view_of(), 1)
+            minute += 1 + seed % 200
+            if minute < 1440 { cards.push(Card { minute, height: 30.0 + (seed % 90).to_f32() }) }
+        }
+        seed = std.hash.xxh64(std.bytes.of_str("$seed").view_of(), 2)
+        let minutes: Vec<u64> = []
+        for c in cards { minutes.push(c.minute) }
+        let (from, to) = plan_hours(minutes)
+        let p = plan(from, to, 44.0, cards)
+        for i in 0..cards.len() {
+            assert p.tops[i] >= p.y(cards[i].minute)
+            assert p.tops[i] + cards[i].height <= p.height
+            if i > 0 { assert p.tops[i] >= p.tops[i - 1] + cards[i - 1].height + CARD_GAP - 0.01 }
+        }
+        for h in p.hours { assert h >= 44.0 }
+    }
+}
+
+test "a height on the plan gives back its hour" {
+    let p = plan(9, 19, 44.0, [Card { minute: 870, height: 200.0 }])
+    for h in 9..19u64 { assert p.hour_at(p.y(h * 60) + 1.0) == h }
+    assert p.hour_at(-5.0) == 9 && p.hour_at(99999.0) == 18
+}
+
+test "15 minutes earlier or later stays inside the day" {
+    let z = Zone.fixed(-18000)
+    assert shown_at(nudge(.None, true, NOW, z), z) == "11:00 AM"
+    let two = zone_at(z, 14, 30)
+    assert shown_at(nudge(.Some(two), true, NOW, z), z) == "2:45 PM" && shown_at(nudge(.Some(two), false, NOW, z), z) == "2:15 PM"
+    assert shown_at(nudge(.Some(two + 60_000), false, NOW, z), z) == "2:30 PM"
+    assert nudge(.Some(zone_at(z, 0, 0)), false, NOW, z) == zone_at(z, 0, 0)
+    assert nudge(.Some(zone_at(z, 23, 45)), true, NOW, z) == zone_at(z, 23, 45)
+}
+
+fn shown_at(at: i64, z: Zone) -> str { due_text(at, true, "2026-12-28", z) }
+
+fn zone_at(z: Zone, h: u64, m: u64) -> i64 { z.ms(at_time(z.local(NOW).date, h, m)) }
+
+fn read_back(text: str) -> str {
+    let z = Zone.fixed(-18000)
+    if read_when(text, NOW, "2026-12-28", z) is .Some(w) { due_text(w.at, w.has_time, "2026-12-28", z) } else { "none" }
+}
+
+test "the due field reads back what it shows" {
+    for t in ["2:45 PM", "9:00 AM", "Jan 4, 2027, 3:00 PM", "Jan 4, 2027", "Dec 31", "Dec 31, 11:59 PM"] { assert read_back(t) == t }
+    assert read_back("jan 4 3pm") == "Jan 4, 2027, 3:00 PM"
+    assert read_back("december 31") == "Dec 31" && read_back("tomorrow 3pm") == "Dec 29, 3:00 PM"
+    assert read_back("friday") == "Jan 1, 2027" && read_back("monday 5pm") == "Jan 4, 2027, 5:00 PM"
+    assert read_back("today") == "" && read_back("in 2h") == "12:42 PM"
+    for t in ["", "soon", "feb 30", "jan 4 lunch", "25:00 pm", "dec"] { assert read_back(t) == "none" }
+}
+
+test "a reminder takes a time from now, a clock time, or a day at 9 AM" {
+    let zone = Zone.fixed(-18_000)
+    // Monday, December 28, 2026, 3:08 PM.
+    let now: i64 = 1798488480000
+    let day = zone.day(now)
+    for (text, minutes) in [("in 1 minute", 1i64), ("in 10 minutes", 10), ("in 1 hour", 60), ("in 2 hours", 120), ("5:08pm", 120), ("tomorrow 3:08pm", 1440), ("tomorrow", 1072), ("Dec 29", 1072)] {
+        assert read_reminder(text, now, day, zone) == .Some(now + minutes * 60_000)
+    }
+    assert read_reminder("whenever", now, day, zone) is .None
+    assert tomorrow_morning(now, zone) == now + 1072 * 60_000
+}

@@ -1,0 +1,64 @@
+/// Compares each field with the last copy both sides agreed on. The original rule, newest whole item wins, loses checks.
+namespace brain
+
+@derive(std.Json, Copy, Eq, Ord)
+pub struct When { pub at: i64, pub has_time: bool }
+
+/// The part of an item that Reminders also holds.
+@derive(std.Json, Eq)
+pub struct Fields { pub title: str, pub done: bool, pub due: Option<When> = .None }
+
+pub fn Item.fields(x: Item) -> Fields {
+    let due: Option<When> = if x.due_at is .Some(at) { .Some(When { at, has_time: x.due_has_time }) } else { .None }
+    Fields { title: x.clean_text.clone(), done: x.status == Status.Done, due }
+}
+
+@derive(Eq)
+pub struct Merged { pub fields: Fields, pub lost_title: Option<str> }
+
+/// One field. None means both sides changed it, to different values.
+fn pick<T: Eq + Clone>(base: T, here: T, there: T) -> Option<T> {
+    if here == there || there == base { return .Some(here.clone()) }
+    if here == base { return .Some(there.clone()) }
+    .None
+}
+
+/// Which copy to compare a field with. If the other side already holds what an unconfirmed push sent, that push landed.
+fn base_of<T: Eq + Clone>(last: T, pending: T, there: T) -> T {
+    if pending == there { pending.clone() } else { last.clone() }
+}
+
+/// With no base, every difference counts as changed on both sides.
+pub fn merge(base: Option<Base>, here: Fields, there: Fields, here_is_newer: bool) -> Merged {
+    let last: Option<Fields> = .None
+    let pending: Option<Fields> = .None
+    if base is .Some(b) { last = b.last.clone(); pending = b.pending.clone() }
+    // The item was never confirmed, but the other side has it, so the first push landed.
+    if last is .None { last = pending.clone() }
+
+    let title: Option<str> = if here.title == there.title { .Some(here.title.clone()) } else { .None }
+    let done: Option<bool> = if here.done == there.done { .Some(here.done) } else { .None }
+    let due: Option<Option<When>> = if here.due == there.due { .Some(here.due) } else { .None }
+    if last is .Some(l) {
+        let p = if pending is .Some(sent) { sent.clone() } else { l.clone() }
+        title = pick(base_of(l.title, p.title, there.title), here.title, there.title)
+        done = pick(base_of(l.done, p.done, there.done), here.done, there.done)
+        due = pick(base_of(l.due, p.due, there.due), here.due, there.due)
+    }
+    let lost: Option<str> = .None
+    if title is .None {
+        lost = .Some(if here_is_newer { there.title.clone() } else { here.title.clone() })
+        title = .Some(if here_is_newer { here.title.clone() } else { there.title.clone() })
+    }
+    Merged {
+        fields: Fields { title: title ?? "", done: done ?? true, due: due ?? later(here.due, there.due) }
+        lost_title: lost
+    }
+}
+
+/// A date beats no date.
+fn later(a: Option<When>, b: Option<When>) -> Option<When> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if x > y { a } else { b }
+}

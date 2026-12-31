@@ -1,0 +1,68 @@
+/// Runs the signed-in `claude` command. Review changes to this file with care.
+/// It sends only what it is given, takes no tools and no settings, and keeps no record of the session.
+namespace blood_link
+
+const TIMEOUT_NS: u64 = 30_000_000_000
+
+@derive(std.Json) struct Status { loggedIn: bool = false }
+@derive(std.Json) struct Said { is_error: bool = true, structured_output: Option<std.json.Value> = .None }
+
+/// `home` is the person's folder and `folder` an empty one, so no project settings load.
+pub layer ClaudeCode(home: str, folder: str): Assistant needs { std.sys.Process, std.sys.Fs } {
+    fn find() -> str fails { Why } {
+        for p in ["$home/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "$home/.claude/local/claude"] {
+            if try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false } { return p.clone() }
+        }
+        fail Why.NotInstalled
+    }
+
+    fn signed_in(program: str) fails { Why } {
+        let out = run(program, ["auth", "status"], "", folder)?
+        let s = try { std.json.decode<Status>(out.stdout)? } catch { std.json.Bad { .. } => fail Why.BadOutput }
+        if !s.loggedIn { fail Why.SignedOut }
+    }
+
+    fn ask(program: str, prompt: str, evidence: str, schema: str) -> str fails { Why } {
+        let out = run(program, ["-p", prompt.clone(), "--output-format", "json", "--json-schema", schema.clone(), "--permission-mode", "dontAsk", "--permission-prompts", "none"
+            "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"], evidence, folder)?
+        read_answer(out.stdout, out.stderr)?
+    }
+}
+
+/// A run that failed can still say it went well, so both the flag and the shape are checked.
+fn read_answer(stdout: str, stderr: str) -> str fails { Why } {
+    let said = try { std.json.decode<Said>(stdout)? } catch { std.json.Bad { .. } => fail reason_in("$stdout\n$stderr") }
+    if said.is_error { fail reason_in("$stdout\n$stderr") }
+    let .Some(value) = said.structured_output else { fail Why.BadOutput }
+    std.json.encode(value)
+}
+
+priv fn has(t: str, list: str) -> bool { for w in list.split("|") { if t.contains(w) { return true } }; false }
+
+/// What an error message is about. The message itself is dropped.
+fn reason_in(text: str) -> Why {
+    let t = std.text.ascii_lower_str(text)
+    if has(t, "not logged in|/login|log in again|authentication_error|invalid api key|oauth token|\"api_error_status\":401") { .SignedOut }
+    else if has(t, "rate limit|rate_limit|usage limit|limit reached|hit your limit|\"api_error_status\":429") { .RateLimited }
+    else if has(t, "enotfound|econnrefused|econnreset|etimedout|connection error|unable to connect|network|fetch failed|offline") { .Offline }
+    else { .BadOutput }
+}
+
+priv fn run(program: str, args: Vec<str>, input: str, folder: str) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { Why } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = folder.clone()
+    cmd.timeout_ns = TIMEOUT_NS
+    let out = try { talk(cmd, input)? } catch { std.sys.IoError { kind, .. } => fail if kind == std.sys.IoKind.NotFound { Why.NotInstalled } else { Why.BadOutput } }
+    if out.timed_out { fail Why.TimedOut }
+    out
+}
+
+priv fn talk(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cmd.cwd)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false })?
+    // A command that stops early closes its end. What it said tells why.
+    let _ = try { child.write_all(std.bytes.of_str(input).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    (move child).close()?
+}

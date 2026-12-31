@@ -1,0 +1,161 @@
+namespace brain
+
+fn item(id: str, text: str) -> Item {
+    Item { id: id.clone(), kind: .Action, raw_text: text.clone(), clean_text: text.clone(), created_at: NOW, created_day: "2026-12-28" }
+}
+
+/// Adds one change to a list of entries, the way the app does.
+fn note(mut log: Vec<Entry>, move change: Change) {
+    let last = if log.is_empty() { "" } else { log[log.len() - 1].hlc.clone() }
+    log.push(Entry { hlc: next_clock(last, NOW, "mac"), change })
+}
+
+fn full_log() -> Vec<Entry> {
+    let log: Vec<Entry> = []
+    let a = item("a", "Send \"José\" the plan\nby 4pm 🧠")
+    a.today_date = .Some("2026-12-28")
+    a.due_at = .Some(NOW)
+    a.due_has_time = true
+    a.tags = [Tag { kind: .Person, slug: "josé" }]
+    note(mut log, .ItemUpsert(a))
+    note(mut log, .ItemUpsert(item("b", "Book room")))
+    note(mut log, .ItemDone(SetDone { id: "b", done: true, at: NOW }))
+    note(mut log, .ItemToday(SetToday { id: "b", day: .Some("2026-12-28") }))
+    note(mut log, .ItemArchived(SetArchived { id: "b", archived: true }))
+    note(mut log, .TagLink(LinkTag { id: "a", tag: Tag { kind: .Project, slug: "q1" } }))
+    note(mut log, .EntityUpsert(Entity { slug: "josé", kind: .Person, name: "José Núñez", role: "IT", details: [Detail { label: "Desk", value: "4B" }] }))
+    note(mut log, .MeetingNotes(Meeting { id: "m", title: "Standup", day: "2026-12-28", start_at: NOW, end_at: NOW + 1 }))
+    note(mut log, .SuggestionResolve(Resolve { id: "s", kept: false }))
+    note(mut log, .SyncBase(Base { id: "a", last: .Some(Fields { title: "t", done: false }), pending: .None }))
+    note(mut log, .TitleLost(LostTitle { id: "a", text: "old" }))
+    note(mut log, .DayRolled(Rolled { day: "2026-12-29", start_at: NOW + 1 }))
+    log
+}
+
+test "every kind of entry survives being written and read" {
+    let log = full_log()
+    for e in log {
+        let line = write_line(e)
+        assert !line.contains("\n")
+        let .Ok(back) = read_line(line) else { assert false; return }
+        assert back == e
+    }
+}
+
+test "replay gives the same state in any file order, and twice" {
+    let log = full_log()
+    let live = State.new()
+    for e in log { let _ = live.apply(e) }
+    let mixed: Vec<Entry> = []
+    for i in 0..log.len() { mixed.push(log[log.len() - 1 - i].clone()); mixed.push(log[i].clone()) }
+    assert State.replay(mixed) == live
+    assert live.count == 12 && live.items.len() == 2
+}
+
+test "unusable lines are named, not guessed at" {
+    let good = write_line(full_log()[0])
+    let kinds: Vec<BadLine> = []
+    for t in [good[0..good.len() - 1].clone(), good.replace("\"v\":1", "\"v\":2"), good.replace("item.upsert", "item.new"), good.replace("\"id\":\"a\"", "\"id\":7"), good.replace("-0000-", "-00-")] {
+        if read_line(t) is .Err(b) { kinds.push(b) }
+    }
+    assert kinds == [BadLine.NotJson, .NewerVersion, .UnknownOp, .BadBody, .BadClock]
+}
+
+test "an edit cannot undo a check, a move or what was first typed" {
+    let s = State.new()
+    let log: Vec<Entry> = []
+    let edited = item("a", "New words")
+    note(mut log, .ItemUpsert(item("a", "Old words")))
+    note(mut log, .ItemDone(SetDone { id: "a", done: true, at: 5 }))
+    note(mut log, .ItemToday(SetToday { id: "a", day: .Some("2026-12-28") }))
+    note(mut log, .ItemUpsert(edited))
+    note(mut log, .ItemDone(SetDone { id: "ghost", done: true, at: 5 }))
+    for e in log { let _ = s.apply(e) }
+    let .Some(a) = s.items.lookup("a") else { assert false; return }
+    assert a.clean_text == "New words" && a.raw_text == "Old words"
+    assert a.status == Status.Done && a.today_date is .Some(_)
+    assert s.items.len() == 1
+}
+
+test "the clock never goes backwards" {
+    let a = next_clock("", 1000, "mac")
+    assert a == "0000000001000-0000-mac"
+    assert next_clock(a, 900, "mac") == "0000000001000-0001-mac"
+    assert next_clock("0000000001000-ffff-mac", 1000, "mac") == "0000000001001-0000-mac"
+    assert next_clock(a, 1001, "mac") == "0000000001001-0000-mac"
+}
+
+test "midnight moves open items, once, and never backwards" {
+    let s = State.new()
+    let zone = sample_zone()
+    let log: Vec<Entry> = []
+    let open = item("a", "Open")
+    open.today_date = .Some("2026-12-28")
+    open.due_at = .Some(NOW)
+    let later = item("b", "Due Friday")
+    later.today_date = .Some("2026-12-28")
+    later.due_at = .Some(NOW + 4 * 86_400_000)
+    let done = item("c", "Done")
+    done.today_date = .Some("2026-12-28")
+    done.status = .Done
+    for x in [open, later, done] { note(mut log, .ItemUpsert(x.clone())) }
+    for e in log { let _ = s.apply(e) }
+
+    let .Some(first) = s.roll_due(NOW, zone) else { assert false; return }
+    assert s.apply(Entry { hlc: next_clock(s.last, NOW, "mac"), change: first }) == Touched.Nothing
+    assert s.roll_due(NOW + 3_600_000, zone) is .None
+
+    // Two midnights pass with the Mac off.
+    let after = NOW + 2 * 86_400_000
+    let .Some(roll) = s.roll_due(after, zone) else { assert false; return }
+    let e = Entry { hlc: next_clock(s.last, after, "mac"), change: roll }
+    assert s.apply(e) == Touched.Items(["a", "b"])
+    let once = s.items.clone()
+    assert s.apply(e) == Touched.Nothing && s.items == once
+    let .Some(a) = s.items.lookup("a") else { assert false; return }
+    let .Some(b) = s.items.lookup("b") else { assert false; return }
+    assert a.rolled_days == 2 && a.due_at is .None && a.today_date == Option.Some("2026-12-30")
+    assert b.due_at is .Some(_)
+    assert s.on_today("2026-12-30").len() == 2 && s.on_today("2026-12-28").len() == 1
+
+    // The clock or the time zone goes back a day.
+    assert s.roll_due(NOW, zone) is .None && s.today("2026-12-28") == "2026-12-30"
+    let _ = s.apply(Entry { hlc: next_clock(s.last, NOW, "mac"), change: .DayRolled(Rolled { day: "2026-12-29", start_at: NOW }) })
+    assert s.items == once && s.rolled_to == "2026-12-30"
+}
+
+test "merge rules with real fields" {
+    let day: Option<When> = .Some(When { at: 1, has_time: false })
+    let base = Fields { title: "Plan", done: false, due: day }
+    let b: Option<Base> = .Some(Base { id: "a", last: .Some(base.clone()) })
+    // The failing case in the guide: checked here, date moved on the phone.
+    let m = merge(b, Fields { title: "Plan", done: true, due: day }, Fields { title: "Plan", done: false, due: .Some(When { at: 9, has_time: true }) }, false)
+    assert m.fields.done && m.fields.due == Option.Some(When { at: 9, has_time: true }) && m.lost_title is .None
+    // Both renamed it: the newer title stays and the other is handed back.
+    let r = merge(b, Fields { title: "Plan A", done: false, due: day }, Fields { title: "Plan B", done: false, due: day }, false)
+    assert r.fields.title == "Plan B" && r.lost_title == Option.Some("Plan A")
+    // An earlier date from one side only is a real choice and stays. Both sides: the later one.
+    let e = merge(b, base, Fields { title: "Plan", done: false, due: .None }, true)
+    assert e.fields.due is .None
+    let l = merge(b, Fields { title: "Plan", done: false, due: .Some(When { at: 5, has_time: false }) }, Fields { title: "Plan", done: false, due: .None }, true)
+    assert l.fields.due == Option.Some(When { at: 5, has_time: false })
+    // No base at all: a check on either side counts.
+    assert merge(.None, base, Fields { title: "Plan", done: true, due: day }, true).fields.done
+    // First push landed but was never confirmed, then it was reopened here.
+    let sent: Option<Base> = .Some(Base { id: "a", pending: .Some(Fields { title: "Plan", done: true, due: day }) })
+    assert !merge(sent, base, Fields { title: "Plan", done: true, due: day }, true).fields.done
+}
+
+test "starting a sync also applies the merged result" {
+    let s = State.new()
+    let log: Vec<Entry> = []
+    let sent = Fields { title: "Send the plan", done: true, due: .Some(When { at: 9, has_time: true }) }
+    note(mut log, .ItemUpsert(item("a", "Plan")))
+    note(mut log, .SyncBase(Base { id: "a", last: .Some(sent.clone()), pending: .Some(sent.clone()), at: 7 }))
+    note(mut log, .SyncBase(Base { id: "a", last: .Some(sent.clone()) }))
+    for e in log { let _ = s.apply(e) }
+    let .Some(a) = s.items.lookup("a") else { assert false; return }
+    assert a.fields() == sent && a.done_at == Option.Some(7) && a.raw_text == "Plan"
+    let .Some(b) = s.bases.lookup("a") else { assert false; return }
+    assert b.pending is .None
+}

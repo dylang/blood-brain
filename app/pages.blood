@@ -1,0 +1,85 @@
+/// Writes the Markdown files, after reading back what a person changed in them.
+namespace blood_brain
+
+fn Vault.write_pages(mut v: Vault, now: i64) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    // With lines missing from the log, a page could lose something it still shows. Leave the files until that is sorted out.
+    if !v.bad.is_empty() { return }
+    // Taking in an edit marks more pages. Each file is rewritten once taken in, so this ends.
+    while v.pages.len() > 0 {
+        let todo = std.mem.replace(mut v.pages, Set.new())
+        let failed: Set<brain.Page> = Set.new()
+        for p in todo.items_view() { let _ = failed.insert(p.clone()) }
+        errdefer { for p in failed.items_view() { let _ = v.pages.insert(p.clone()) } }
+        for p in todo.items_view() {
+            v.write_page(p, now)?
+            let _ = failed.remove(p)
+        }
+    }
+}
+
+priv fn Vault.write_page(mut v: Vault, p: brain.Page, now: i64) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    let .Some(name) = v.state.path(p) else { return }
+    let path = "${v.dir}/$name"
+    if std.sys.Fs.exists(path)? {
+        let file = text_of(path)?
+        match brain.read_stamp(file) {
+            .Untouched => if brain.is_page(file, v.state.render(v.zone, p)) { v.clear_conflict(name)?; return },
+            .NoStamp => return v.conflict(p, name, .NoStamp)?,
+            .Edited { body, clock, sum } => {
+                match brain.read_edits(v.state_at(clock)?, v.zone, p, body, sum) {
+                    .Err(why) => return v.conflict(p, name, why)?,
+                    .Ok(edits) => {
+                        let changes = v.state.changes_for(edits, p, now, v.zone, clock)
+                        try { v.save(changes, now)? } catch { VaultError.Held => return v.conflict(p, name, .Held)?, _ => ? }
+                    },
+                }
+            },
+        }
+    }
+    v.write_file(p, name)?
+    v.clear_conflict(name)?
+}
+
+priv fn Vault.write_file(v: Vault, p: brain.Page, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${v.dir}/$name"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? v.dir)?
+    // Flushed first, or a power cut could leave half a page that looks like an edit.
+    std.sys.Fs.write_durable(path, brain.stamped(v.state.render(v.zone, p), v.state.last), .Ordered)?
+}
+
+/// Rare, so it reads the log again instead of keeping every entry in memory.
+priv fn Vault.state_at(v: Vault, clock: str) -> brain.State needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    if clock == v.state.last { return v.state.clone() }
+    let (entries, _, _) = read_log(v.dir, v.device)?
+    let old: Vec<brain.Entry> = []
+    for e in move entries { if e.hlc <= clock { old.push(e) } }
+    brain.State.replay(old)
+}
+
+/// Empty if it is not text, which reads as a file without a stamp.
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => "", _ => ? }
+}
+
+priv fn conflict_name(name: str) -> str { "${name[0..name.len() - 3]}.conflict.md" }
+
+priv fn Vault.conflict(mut v: Vault, p: brain.Page, name: str, why: brain.Unclear) needs { std.sys.Fs } fails { std.sys.IoError } {
+    v.forget_conflict(name)
+    v.conflicts.push(Conflict { path: name.clone(), why })
+    v.write_file(p, conflict_name(name))?
+}
+
+priv fn Vault.forget_conflict(mut v: Vault, name: str) {
+    let left: Vec<Conflict> = []
+    for c in v.conflicts { if c.path != name { left.push(Conflict { path: c.path.clone(), why: c.why }) } }
+    v.conflicts = left
+}
+
+/// The file is clear again, so the app's own copy beside it goes. A copy that someone edited stays.
+priv fn Vault.clear_conflict(mut v: Vault, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    v.forget_conflict(name)
+    let path = "${v.dir}/${conflict_name(name)}"
+    if !std.sys.Fs.exists(path)? { return }
+    let file = text_of(path)?
+    if brain.read_stamp(file) == brain.FileState.Untouched { std.sys.Fs.remove(path)? }
+}

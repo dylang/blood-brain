@@ -1,0 +1,49 @@
+/// No network and no calendar code. The app touches its vault folder, its own windows and the clipboard. Anything else goes through blood_link.
+Package {
+    name: "blood_brain"
+    entry: "blood_brain.main"
+    caps: [.Scheduler, .Fs, .Env, .Stdio, .Clock, .Random, .Process]
+    // Everything it may call outside Blood. All of it is in app/native.blood, app/look.blood and app/day.blood.
+    ffi: Ffi {
+        symbols: [
+            "blood_mac_nswindow", "blood_ui_post_event", "sel_getName", "sel_registerName", "objc_allocateClassPair", "class_addIvar",
+            "class_addMethod", "objc_registerClassPair", "object_getInstanceVariable", "object_setInstanceVariable", "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop", "objc_release", "bb_box_key", "bb_box_command", "bb_box_changed", "NSTextView", "NSScrollView", "NSString",
+            "NSColor", "NSFont", "NSApplication", "alloc", "initWithFrame:", "stringWithUTF8String:", "UTF8String", "string", "setString:",
+            "contentView", "addSubview:", "removeFromSuperview", "setFrame:", "setHidden:", "bounds", "frame", "isFlipped", "setDocumentView:",
+            "setDrawsBackground:", "setBorderType:", "setHasVerticalScroller:", "setAutohidesScrollers:", "scrollPoint:", "setFont:",
+            "systemFontOfSize:", "colorWithSRGBRed:green:blue:alpha:", "setTextColor:", "setInsertionPointColor:", "setRichText:",
+            "setImportsGraphics:", "setAllowsUndo:", "setAutomaticQuoteSubstitutionEnabled:", "setAutomaticDashSubstitutionEnabled:",
+            "setAutomaticSpellingCorrectionEnabled:", "setTextContainerInset:", "textContainer", "setLineFragmentPadding:",
+            "setWidthTracksTextView:", "setVerticallyResizable:", "setHorizontallyResizable:", "setDelegate:", "setAccessibilityLabel:",
+            "layoutManager", "ensureLayoutForTextContainer:", "usedRectForTextContainer:", "selectedRange", "setSelectedRange:", "hasMarkedText",
+            "window", "firstResponder", "makeFirstResponder:", "sharedApplication", "currentEvent", "modifierFlags", "keyCode",
+            "charactersIgnoringModifiers", "isKindOfClass:", "undoManager", "removeAllActions", "activateIgnoringOtherApps:",
+            "makeKeyAndOrderFront:",
+            "NSPasteboard", "generalPasteboard", "clearContents", "setString:forType:", "NSWorkspace", "sharedWorkspace", "openURL:", "NSURL",
+            "URLWithString:", "accessibilityDisplayShouldReduceMotion", "accessibilityDisplayShouldReduceTransparency",
+            "accessibilityDisplayShouldIncreaseContrast", "CopySymbolicHotKeys", "count", "objectAtIndex:", "objectForKey:", "intValue", "NSObject", "NSDate",
+            "dateWithTimeIntervalSinceNow:", "nextEventMatchingMask:untilDate:inMode:dequeue:",
+            "init", "bb_hand_open", "bb_hand_dock", "NSAppleEventManager", "sharedAppleEventManager",
+            "setEventHandler:andSelector:forEventClass:andEventID:", "objc_retain", "NSStatusBar", "systemStatusBar", "statusItemWithLength:", "button", "NSImage",
+            "imageWithSystemSymbolName:accessibilityDescription:", "setImage:", "setTarget:", "setAction:", "setToolTip:",
+            "blood_mac_register_material", "NSEvent",
+            "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+            "postEvent:atStart:",
+            "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:", "windowNumber",
+        ]
+        macos: Link { frameworks: ["AppKit", "Carbon"] }
+    }
+    deps: [
+        Dep { name: "brain", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "blood_link", source: .Path { path: "../link" }, allow_ffi: true, caps: [.Fs, .Process, .Clock] }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        // Only for reminder notifications.
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+    ]
+}

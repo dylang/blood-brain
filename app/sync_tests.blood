@@ -1,0 +1,173 @@
+/// The app with a Reminders list in memory behind it, and the private content check on every way in.
+namespace blood_brain
+
+struct Phone2 { list: Vec<brain.Remote>, made: u64 = 0, down: Option<blood_link.Why> = .None }
+
+/// Answers what the app asked for, and saves what it wants to save, until nothing is left.
+fn settle_all(mut a: App, mut v: Vault, mut p: Phone2) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    for _ in 0u64..12 {
+        save(mut a, mut v)?
+        for e in move std.mem.take(mut a.effects) {
+            if e is .Reach(.Sync { ticket }) { a.act(.Told(.Listed { ticket, list: "L1", found: if p.down is .None { p.list.clone() } else { [] }, why: p.down })) }
+            else if e is .Reach(.Push { ticket, all }) {
+                let ids: Vec<str> = []
+                for x in all { if give(mut p, x) { ids.push(x.id.clone()) } }
+                a.act(.Told(.Landed { ticket, ids, why: .None }))
+            }
+        }
+    }
+}
+
+fn give(mut p: Phone2, x: brain.Push) -> bool {
+    let at: Option<u64> = .None
+    for i in 0..p.list.len() { if p.list[i].id == x.id || p.list[i].key == x.key { at = .Some(i) } }
+    match x.want {
+        .Remove => { if at is .Some(i) { let _ = p.list.try_remove(i) } },
+        .Put(f) => if at is .Some(i) { p.list[i].fields = f.clone(); p.list[i].id = x.id.clone() }
+            else { p.made += 1; p.list.push(brain.Remote { key: "k${p.made}", id: x.id.clone(), fields: f.clone() }) },
+    }
+    true
+}
+
+/// The app with Reminders chosen and its test passed.
+fn on_phone(mut a: App) {
+    a.act(.Use(.Phone(.Reminders)))
+    back(mut a, sent(mut a), 3, .None, [])
+}
+
+fn reminder(p: Phone2, title: str) -> Option<brain.Remote> { for r in p.list { if r.fields.title == title { return .Some(r.clone()) } }; .None }
+
+test "Today is on the phone after the test passes, and changes go both ways" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let p = Phone2 { list: [] }
+        settle_all(mut a, mut v, mut p)?
+        assert p.list.is_empty()
+        on_phone(mut a)
+        // The test takes the first effect, so the sync starts on the next minute at the latest.
+        a.sync = Sync {}
+        a.act(.Tick)
+        settle_all(mut a, mut v, mut p)?
+        let open: u64 = 0
+        for x in a.today { if x.status == brain.Status.Open { open += 1 } }
+        assert open > 2 && p.list.len() == open && a.sync.at == a.now
+        assert a.sync.stage is .Idle
+
+        let title = "Confirm the pilot teams"
+        let .Some(x) = has_item(a, title) else { assert false; return }
+        a.act(.Check(x.id))
+        settle_all(mut a, mut v, mut p)?
+        assert reminder(p, title) is .Some(r) && r.fields.done
+
+        for i in 0..p.list.len() { if p.list[i].fields.title == "Reply to Kofi about scope" { p.list[i].fields.done = true } }
+        p.list.push(brain.Remote { key: "NEW", fields: brain.Fields { title: "Buy cake for @maya", done: false } })
+        a.now += 60_000
+        a.act(.Tick)
+        settle_all(mut a, mut v, mut p)?
+        assert has_item(a, "Reply to Kofi about scope") is .Some(k) && k.status == brain.Status.Done
+        assert a.item("r-NEW") is .Some(n) && n.today_date == .Some(a.day()) && n.source == brain.Source.Reminders
+        a.act(.Go(.Connect))
+        assert on_card(a, .Phone, "step").contains("in step with the list at 3:09")
+    }
+}
+
+test "a list that stops working says so once, and comes back by itself" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let p = Phone2 { list: [] }
+        on_phone(mut a)
+        a.sync = Sync {}
+        a.act(.Tick)
+        settle_all(mut a, mut v, mut p)?
+        let n = a.today.len()
+        p.down = .Some(.PermissionOff)
+        a.now += 60_000
+        a.act(.Tick)
+        settle_all(mut a, mut v, mut p)?
+        assert a.standing(.Phone) == "Stopped working" && a.today.len() == n && a.details(.Phone).contains("Step 1 of 3 failed")
+        p.down = .None
+        a.now += 60_000
+        a.act(.Tick)
+        settle_all(mut a, mut v, mut p)?
+        assert a.works(.Phone)
+        // An answer that never comes does not stop the next one.
+        a.act(.Tick)
+        let _ = std.mem.take(mut a.effects)
+        a.now += 60_000
+        a.act(.Tick)
+        let asked = false
+        for e in move std.mem.take(mut a.effects) { if e is .Reach(.Sync { .. }) { asked = true } }
+        assert asked
+        // Back to this Mac only: nothing more is read.
+        a.act(.Use(.Phone(.Here)))
+        let _ = std.mem.take(mut a.effects)
+        a.now += 60_000
+        a.act(.Tick)
+        assert a.effects.is_empty()
+    }
+}
+
+test "a held line stays in the field with the reason, and nothing is saved" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        a.act(.Told(.Blocked { list: ["Fabrikam"] }))
+        for (line, reason) in [("Call 212-555-0142", "phone number"), ("account 48213 is late", "account number"), ("Fabrikam wants a demo", "Fabrikam")] {
+            hear(mut a, line, ENTER, "")
+            assert a.draft == line && a.jobs.is_empty()
+            assert says(a, .Main, "page>top>capture>under>held").contains(reason) || says(a, .Panel, "body>capture>under>held").contains(reason)
+        }
+        hear(mut a, "They want a demo", ENTER, "")
+        save(mut a, mut v)?
+        assert named(a, "They want a demo") is .Some(_) && a.draft.is_empty()
+
+        // The editor keeps the words and says why, for a note, a new person and a detail.
+        let x = a.facts[0].clone()
+        a.act(.Edit(Pick { side: .Know, id: x.id.clone() }))
+        lose(mut a, "Ring 212-555-0142")
+        a.act(.Save)
+        assert a.edit is .Some(e) && e.problem.contains("phone number") && a.jobs.is_empty()
+        a.act(.Cancel)
+        a.act(.Go(.Find))
+        a.act(.Edit(Pick { side: .Page, id: "f:person" }))
+        lose(mut a, "Bo Fabrikam")
+        a.act(.Save)
+        assert a.edit is .Some(e) && e.problem.contains("Fabrikam") && a.jobs.is_empty()
+        a.act(.Cancel)
+    }
+}
+
+test "a meeting with a held name is not kept, but the note is" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        a.act(.Use(.Calendar(.File)))
+        back(mut a, sent(mut a), 2, .None, [event("x1", "Fabrikam review", -5, 30)])
+        a.act(.Told(.Blocked { list: ["Fabrikam"] }))
+        hear(mut a, "They liked it", ENTER, "")
+        save(mut a, mut v)?
+        assert named(a, "They liked it") is .Some(x) && x.meeting_id is .None && !v.state.meetings.contains("x1")
+    }
+}
+
+test "the vault refuses what the window missed, and a held edit in a file is left there" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        std.sys.Fs.write_durable("/v/$BLOCKED_FILE", std.bytes.of_str("# note\nFabrikam\n").view_of(), .Ordered)?
+        v.read_blocked()
+        assert v.blocked == ["Fabrikam"] && v.blocked_ok
+        let n = v.state.count
+        let x = a.facts[0].clone()
+        x.clean_text = "Fabrikam"
+        let refused = try { v.save([.ItemToday(brain.SetToday { id: x.id.clone() }), .ItemUpsert(x)], LATE)?; false } catch { VaultError.Held => true, _ => false }
+        assert refused && v.state.count == n
+
+        v.settle(LATE)?
+        let page = std.sys.Fs.read_text("/v/today.md")?
+        std.sys.Fs.write_durable("/v/today.md", std.bytes.of_str(page.replace("Confirm the pilot teams", "Confirm Fabrikam")).view_of(), .Ordered)?
+        let before = v.state.count
+        let day = v.state.pages_for(.Items([a.today[0].id.clone()]))
+        for q in day { let _ = v.pages.insert(q.clone()) }
+        v.settle(LATE)?
+        assert v.state.count == before && std.sys.Fs.read_text("/v/today.md")?.contains("Confirm Fabrikam")
+        assert v.conflicts.any(|c| c.why == brain.Unclear.Held)
+    }
+}

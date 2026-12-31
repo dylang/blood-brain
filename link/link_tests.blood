@@ -1,0 +1,95 @@
+/// Every connection forced into every failure, with nothing outside this process.
+namespace blood_link
+
+/// Fails at a step: 0 permission, 1 finding the list, 2 the last one, and 9 not at all.
+layer FakeMac(step: u64, why: Why): Mac {
+    fn access(_thing: Thing) -> Access { if step == 0 { .Refused } else { .Full } }
+    fn account(_thing: Thing) -> str fails { Why } { if step == 1 { fail why }; "Test" }
+    fn events(from: i64, _to: i64) -> Vec<brain.Event> fails { Why } { if step == 2 { fail why }; [brain.Event { id: "a", title: "One", start_at: from, end_at: from + 1 }] }
+    fn round_trip() fails { Why } { if step == 2 { fail why } }
+    fn reminders(_zone: brain.Zone) -> (str, Vec<brain.Remote>) fails { Why } { if step < 3 { fail why }; ("L", []) }
+    fn push(all: Vec<brain.Push>, _zone: brain.Zone) -> Vec<str> fails { Why } { if step < 3 { fail why }; let out: Vec<str> = []; for p in all { out.push(p.id.clone()) }; out }
+}
+
+layer FakeClaude(step: u64, why: Why, answer: str): Assistant {
+    fn find() -> str fails { Why } { if step == 0 { fail why }; "/x/claude" }
+    fn signed_in(_program: str) fails { Why } { if step == 1 { fail why } }
+    fn ask(_program: str, _prompt: str, _evidence: str, _schema: str) -> str fails { Why } { if step == 2 { fail why }; answer.clone() }
+}
+
+const RIGHT: str = "{\"answer\":\"On Thursday at 16:00\",\"cites\":[1]}"
+const FORCED: [Why; 4] = [.PermissionOff, .SignedOut, .Offline, .RateLimited]
+
+test "each failure is reported at the step where it happened" {
+    for why in FORCED {
+        for step in 0u64..3 {
+            provide { FakeMac(step, why), FakeClaude(step, why, RIGHT) } {
+                let (m, events) = check_mac(0, 100)
+                assert m.passed == step && m.why is .Some(_) && events.is_empty() && !m.code.is_empty()
+                let r = check_reminders()
+                assert r.passed == step && r.why is .Some(_)
+                if step > 0 { assert m.why == .Some(why) && r.why == .Some(why) } else { assert m.why == .Some(.PermissionOff) }
+                let c = check_claude()
+                assert c.passed == step && c.why == .Some(why)
+            }
+        }
+    }
+    provide { FakeMac(9, .Offline), FakeClaude(9, .Offline, RIGHT) } {
+        let (m, events) = check_mac(0, 100)
+        assert m.why is .None && m.passed == 3 && events.len() == 1 && m.about.contains("1 event")
+        assert check_reminders().why is .None && check_claude().why is .None
+    }
+}
+
+test "an answer that cites the wrong item, or none, is not accepted" {
+    for bad in ["{\"answer\":\"Thursday\",\"cites\":[2]}", "{\"answer\":\"Thursday\",\"cites\":[1,7]}", "{\"answer\":\"Thursday\",\"cites\":[]}", "{\"answer\":\"Friday\",\"cites\":[1]}", "{}", "Thursday [1]"] {
+        provide { FakeClaude(9, .Offline, bad) } { let c = check_claude(); assert c.why == .Some(.BadOutput) && c.passed == 2 }
+    }
+}
+
+test "what claude prints is read, and only the reason for a failure is kept" {
+    assert read_answer("{\"is_error\":false,\"result\":\"x\",\"structured_output\":$RIGHT}", "")?.contains("Thursday")
+    let cases: Vec<(str, Why)> = [("{\"is_error\":true,\"result\":\"Not logged in · Please run /login\"}", .SignedOut), ("{\"is_error\":true,\"result\":\"You've hit your limit\"}", .RateLimited)
+        ("{\"is_error\":true,\"api_error_status\":429}", .RateLimited), ("{\"is_error\":true,\"result\":\"Unable to connect to API (ENOTFOUND)\"}", .Offline)
+        ("{\"is_error\":false,\"result\":\"Thursday\"}", .BadOutput), ("", .BadOutput), ("not json", .BadOutput), ("{\"structured_output\":$RIGHT}", .BadOutput)]
+    for (text, want) in cases {
+        let got: Option<Why> = try { let _ = read_answer(text, "")?; .None } catch { w => .Some(w) }
+        assert got == .Some(want)
+    }
+}
+
+test "only the test calendar file is read" {
+    let file = "BEGIN:VCALENDAR\nX-WR-CALNAME:OWN_TITLE\nBEGIN:VEVENT\nUID:a\nDTSTART:20261229T100000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:b\nDTSTART:soon\nEND:VEVENT\nEND:VCALENDAR\n"
+    let (from, to): (i64, i64) = (1798502400000, 1798588800000)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.Fs.write_durable("/c/good.ics", std.bytes.of_str(file.replace("OWN_TITLE", SAMPLE)).view_of(), .Ordered)?
+        std.sys.Fs.write_durable("/c/real.ics", std.bytes.of_str(file.replace("OWN_TITLE", "My work")).view_of(), .Ordered)?
+        std.sys.Fs.write_durable("/c/page.html", std.bytes.of_str("<html>").view_of(), .Ordered)?
+        let (r, events) = check_file("/c/good.ics", from, to, brain.Zone.fixed(0))
+        assert r.why is .None && r.passed == 2 && events.len() == 1 && r.about == "1 event in the next three days. 1 event could not be read and is left out"
+        for (path, why, passed) in [("/c/real.ics", Why.NotSample, 1u64), ("/c/page.html", Why.NotCalendar, 1), ("/c/none.ics", Why.NotFound, 0), ("", Why.NotFound, 0)] {
+            let (bad, none) = check_file(path, from, to, brain.Zone.fixed(0))
+            assert bad.why == .Some(why) && bad.passed == passed && none.is_empty()
+        }
+    }
+}
+
+
+test "a reminder that is not saved holds what was written to it" {
+    provide { Kit } {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let store = Kit.init(Kit.alloc(Kit.store_class()))
+        defer Kit.release(store)
+        let zone = brain.Zone.fixed(-18_000)
+        let item = Kit.reminder(Kit.reminder_class(), store)
+        let at: i64 = 1798488480000
+        for f in [brain.Fields { title: "Größe 🧠 one\ntwo", done: true, due: .Some(brain.When { at: at - at % 60_000, has_time: true }) }
+            brain.Fields { title: "Plain", done: false, due: .Some(brain.day_when(zone.local(at).date, zone)) }, brain.Fields { title: "No day", done: false }] {
+            write_reminder(item, "x7", f, zone)
+            let r = read_reminder(item, zone)
+            assert r.id == "x7" && r.fields.title == brain.one_title(f.title) && r.fields.done == f.done && r.fields.due == f.due
+        }
+    }
+}

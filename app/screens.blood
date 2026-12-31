@@ -1,0 +1,605 @@
+/// The main window: Stream, Find, the morning review and the Today pane.
+namespace blood_brain
+
+const TODAY_W: f32 = 348.0
+const PAD: f32 = 18.0
+
+pub fn main_window(a: App, mut v: ui.View<Msg>) {
+    bind_keys(mut v, a, .Main)
+    let wide = v.width()
+    let glow = ui.Gradient { from: ui.Color.from_rgb(if a.look.solid { 0x170F13 } else { 0x2B141C }, 1.0), to: ui.Color.from_rgb(0x100B0E, 1.0), vertical: true }
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ground()), gradient: .Some(glow) }) }) { mut v =>
+        v.on_click(.Blank)
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            top_row(mut v, a)
+            notices(mut v, a)
+            v.col("capture_pad", ui.Box { pad: ui.Insets { left: PAD, top: 4.0, right: PAD, bottom: 14.0 } }) { mut v => capture_card(mut v, a, MAIN_BOX, a.main_box == MAIN_BOX) }
+            rule(mut v, "under", a)
+            v.row("panes", ui.Box { h: .Fill }) { mut v =>
+                v.col("left", ui.Box { w: .Fill, h: .Fill }) { mut v => left_pane(mut v, a, wide - TODAY_W - 1.0) }
+                v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(hairline(a.look.contrast)) }) })
+                v.col("right", ui.Box { w: .Fixed(TODAY_W), h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0B0709, 0.35)) }) }) { mut v => today_pane(mut v, a) }
+            }
+            rule(mut v, "over", a)
+            hints(mut v, a)
+        }
+        toast_over(mut v, a, 52.0)
+        carry_over(mut v, a)
+        menu_over(mut v, a, false)
+        if a.keys { key_sheet(mut v, a) }
+    }
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str, a: App) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(hairline(a.look.contrast)) }) }) }
+
+/// Every key that is not typed into a box.
+pub fn bind_keys(mut v: ui.View<Msg>, a: App, win: Win) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let all: Vec<u32> = ['k', '1', '2', '3', '4', '5', ',', '[', ']', 'f', 't', '/', 'c', 'z']
+    let plain: Vec<u32> = ['e', 't', 'm', 'k', 'n', 's', 'r']
+    for c in all { v.key(ui.KeyIn.Char { ch: c }, cmd, .Press { win, key: .Cmd(c) }) }
+    v.key(.Hotkey { id: 1 }, none, .Panel)
+    v.key(.Escape, none, .Press { win, key: .Esc })
+    v.key(.Up, none, .Press { win, key: .Up })
+    v.key(.Down, none, .Press { win, key: .Down })
+    // Enter and Space also press the button that Tab moved to, so they are only taken when a row is picked.
+    if a.pick is .None && a.menu is .None { return }
+    for (k, p) in [(ui.KeyIn.Enter, Press.Enter), (ui.KeyIn.Space, Press.Space), (ui.KeyIn.Left, Press.Left), (ui.KeyIn.Right, Press.Right)] { v.key(k, none, .Press { win, key: p }) }
+    v.key(.Up, ui.Mods { opt: true }, .Press { win, key: .Earlier })
+    v.key(.Down, ui.Mods { opt: true }, .Press { win, key: .Later })
+    for c in plain { v.key(ui.KeyIn.Char { ch: c }, none, .Press { win, key: .Ch(c) }) }
+}
+
+priv fn top_row(mut v: ui.View<Msg>, a: App) {
+    v.stack("top", ui.Box { h: .Fixed(46.0) }) { mut v =>
+        v.row("mark", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            v.system_symbol("brain", "brain", 22.0, 16.0, 1, .Color { color: red() })
+            v.text("name", "Blood Brain", v.style(ink(18.0, SERIF, paper())))
+        }
+        v.row("sides", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: 86.0, right: PAD } }) { mut v =>
+            icon_button(mut v, "back", "chevron.left", "Back", if a.back.is_empty() { light(0.25) } else { paper() }, .Back)
+            icon_button(mut v, "ahead", "chevron.right", "Forward", if a.ahead.is_empty() { light(0.25) } else { paper() }, .Forward)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            if a.sample { v.text("sample", "Sample data", v.style(ink(13.0, ui.FACE_MEDIUM, amber()))); v.spacer("g2", .Fixed(12.0), .Fixed(1.0)) }
+            let on = a.tab == Tab.Connect
+            v.row("connect", ui.Box { w: .Hug, gap: 7.0, align: .Center, style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 5.0), hover_bg: .Some(light(0.10)), bg: if on { .Some(ui.Color.from_rgb(0x4A1D29, 1.0)) } else { .None } }) }) { mut v =>
+                if a.calendar_down() { v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { radius: 3.5, bg: .Some(amber()) }) }) }
+                v.text("t", "Connections", v.style(ink(13.0, ui.FACE_MEDIUM, if on { paper() } else { rose() })))
+            }
+            v.on_click(.Go(.Connect))
+            v.spacer("g3", .Fixed(6.0), .Fixed(1.0))
+            // Does what the shortcut does, so the panel can be tried without it.
+            v.row("panel", ui.Box { w: .Hug, gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 5.0), bg: .Some(ui.Color.from_rgb(0x4A1D29, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x6A2230, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xA83A4C, 1.0)) }) }) { mut v =>
+                v.text("t", "Floating panel", v.style(ink(13.0, ui.FACE_MEDIUM, paper())))
+                v.text("k", "⌃⌥Space", v.style(ink(12.0, ui.FACE_REGULAR, quiet())))
+            }
+            v.on_click(.Panel)
+            v.describe_click_label("Open the floating panel")
+        }
+    }
+}
+
+priv fn notices(mut v: ui.View<Msg>, a: App) {
+    let st = ui.Style { radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), bg: .Some(ui.Color.from_rgb(0x3B2A14, 1.0)), border_w: 1.0, border: .Some(ui.Color.from_rgb(0x7A5320, 1.0)) }
+    if !a.taken && a.notices.is_empty() && a.ringing().is_empty() { return }
+    v.col("notices", ui.Box { gap: 6.0, pad: ui.Insets { left: PAD, right: PAD, bottom: 8.0 } }) { mut v =>
+        ring_rows(mut v, a)
+        if a.taken {
+            v.row("keys", ui.Box { gap: 10.0, align: .Center, style: v.style(st) }) { mut v =>
+                v.text_box("t", "macOS is using Control Option Space. To open the panel with it, turn off “Select next source in Input menu” in Keyboard Shortcuts, Input Sources.", .Fill, .Hug, v.style(ink(13.0, ui.FACE_REGULAR, paper())))
+                text_button(mut v, "fix", "Open Keyboard settings", "", false, .FixKeys)
+            }
+        }
+        for i in 0..a.notices.len() {
+            v.row("n$i", ui.Box { gap: 10.0, align: .Center, style: v.style(st) }) { mut v =>
+                v.text_box("t", a.notices[i], .Fill, .Hug, v.style(ink(13.0, ui.FACE_REGULAR, paper())))
+                icon_button(mut v, "x", "xmark", "Hide", quiet(), .HideNotice(i))
+            }
+        }
+    }
+}
+
+priv fn left_pane(mut v: ui.View<Msg>, a: App, room: f32) {
+    v.row("tabs", ui.Box { gap: 6.0, pad: ui.Insets { left: PAD, top: 14.0, bottom: 10.0 } }) { mut v =>
+        for (t, name, key) in [(Tab.Stream, "Stream", "⌘1"), (Tab.Ask, "Ask Brain", "⌘2"), (Tab.Meetings, "Meetings", "⌘3"), (Tab.Find, "Find", "⌘4"), (Tab.Work, "Work Complete", "⌘5")] {
+            let on = a.tab == t
+            let s = ui.Style { radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), bg: if on { .Some(ui.Color.from_rgb(0x4A1D29, 1.0)) } else { .None }, hover_bg: .Some(if on { ui.Color.from_rgb(0x4A1D29, 1.0) } else { light(0.07) }), border_w: 1.0, border: .Some(if on { ui.Color.from_rgb(0xA83A4C, 1.0) } else { ui.Color.clear() }) }
+            v.row(name, ui.Box { w: .Hug, gap: 7.0, align: .Center, style: v.style(s) }) { mut v =>
+                v.text("n", name, v.style(ink(14.0, ui.FACE_MEDIUM, if on { paper() } else { quiet() })))
+                v.text("k", key, v.style(ink(11.0, ui.FACE_REGULAR, quiet())))
+            }
+            v.on_click(.Go(t))
+            v.describe_radio(on)
+        }
+    }
+    match a.tab {
+        .Stream => if a.review.is_empty() { stream(mut v, a, room) } else { review(mut v, a, room) }
+        .Find => find(mut v, a, room)
+        .Work => work_done(mut v, a, room - 2.0 * PAD)
+        .Connect => connections(mut v, a, room)
+        .Ask => later(mut v, "Ask Brain", "Written answers with their sources are not built yet. Until then, a line that ends in ? stays in the field.")
+        .Meetings => later(mut v, "Meetings", "The day strip and meeting notes are not built yet. Today’s sample meetings are beside your day on the right.")
+    }
+}
+
+priv fn later(mut v: ui.View<Msg>, title: str, text: str) {
+    v.col("later", ui.Box { gap: 8.0, pad: ui.Insets.xy(26.0, 30.0), max_w: 460.0 }) { mut v =>
+        v.text("t", title, v.style(ink(26.0, SERIF, paper())))
+        v.text_box("d", text, .Fill, .Hug, v.style(ink(14.0, ui.FACE_REGULAR, quiet())))
+    }
+}
+
+// ---- stream ----
+
+priv fn stream(mut v: ui.View<Msg>, a: App, room: f32) {
+    let col = (room - 2.0 * PAD - 14.0) / 2.0
+    v.row("lists", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: PAD, right: PAD } }) { mut v =>
+        for (side, title) in [(Side.Know, "What I know"), (Side.Owe, "What I owe")] {
+            let list = if side == Side.Know { a.facts.clone() } else { a.owed.clone() }
+            let (moving, over) = if a.carry is .Some(c) && a.item(c.id) is .Some(x) { ((x.kind == brain.Kind.Action) != (side == Side.Owe), c.over == .Some(side)) } else { (false, false) }
+            let st = ui.Style { radius: 12.0, bg: if over { .Some(ui.Color.from_rgb(0x5A2230, 0.55)) } else { .None }, border_w: 1.0, border: .Some(if over { ui.Color.from_rgb(0xC24454, 1.0) } else if moving { light(0.22) } else { ui.Color.clear() }) }
+            v.col(title, ui.Box { w: .Fixed(col), h: .Fill, gap: 6.0, style: v.style(st) }) { mut v =>
+                v.text("title", if moving { if side == Side.Owe { "Drop here to make it an action" } else { "Drop here to make it a fact" } } else { title }, v.style(ui.Style { pad: ui.Insets { left: 9.0, top: 4.0 }, ..head() }))
+                v.scroll(if side == Side.Know { "know" } else { "owe" }, ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                    if list.is_empty() && a.ready { v.text_box("none", if side == Side.Know { "Facts you save appear here." } else { "Nothing open. Start a line with a verb to add an action." }, .Fill, .Hug, v.style(small())) }
+                    for x in list { item_row(mut v, a, x, RowKind { side, tags: true, from: true, pin: true, room: col }) }
+                    if (side == Side.Know && a.more_facts) || (side == Side.Owe && a.more_owed) { text_button(mut v, "more", "Show more", "", false, .More) }
+                    v.spacer("end", .Fill, .Fixed(16.0))
+                }
+            }
+        }
+    }
+}
+
+/// Everything finished, by the day it was finished.
+priv fn work_done(mut v: ui.View<Msg>, a: App, room: f32) {
+    v.scroll("work", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { left: PAD, right: PAD } }) { mut v =>
+        if a.work.is_empty() && a.ready { v.text_box("none", "Nothing finished yet. What you check off is kept here, by date.", .Fill, .Hug, v.style(small())) }
+        let i: u64 = 0
+        while i < a.work.len() {
+            let day = a.zone.day(a.work[i].done_at ?? a.work[i].created_at)
+            let end = i
+            while end < a.work.len() && a.zone.day(a.work[end].done_at ?? a.work[end].created_at) == day { end += 1 }
+            let name = if day == a.zone.day(a.now) { "Today" } else { brain.day_text(day) }
+            // The last day may go on past what is shown, and then its count is not known here.
+            v.text("day $day", if end == a.work.len() && a.work_all > end { name } else { "$name, ${end - i}" }, v.style(head()))
+            for n in i..end { item_row(mut v, a, a.work[n], RowKind { side: .Work, tags: true, from: true, due: false, time: true, room }) }
+            v.spacer("after $day", .Fill, .Fixed(12.0))
+            i = end
+        }
+        if a.work_all > a.work.len() { text_button(mut v, "more", "Show more", "", false, .More) }
+        v.spacer("end", .Fill, .Fixed(16.0))
+    }
+}
+
+priv fn review(mut v: ui.View<Msg>, a: App, room: f32) {
+    v.scroll("review", ui.Box { h: .Fill, pad: ui.Insets { left: PAD, right: PAD, bottom: 16.0 } }) { mut v =>
+        let st = card(a.look, false)
+        st.pad = ui.Insets.all(18.0)
+        v.col("card", ui.Box { gap: 10.0, style: v.style(st) }) { mut v =>
+            v.row("hello", ui.Box { gap: 7.0, align: .Baseline }) { mut v =>
+                let hour = a.zone.local(a.now).time.hour.to_u64()
+                v.text("g", "Good ${if hour < 12 { "morning" } else if hour < 18 { "afternoon" } else { "evening" }}.", v.style(ink(26.0, SERIF, paper())))
+                v.text("n", "${a.review.len()} carried over.", v.style(ink(26.0, SERIF, red())))
+            }
+            for x in a.review {
+                if editing(a, .Owe, x.id) { editor(mut v, a, x.id, room - 80.0); continue }
+                let old = x.rolled_days >= STALE_DAYS
+                v.row(x.id, ui.Box { gap: 10.0, align: .Center, style: v.style(row_style(a, .Owe, x.id)) }) { mut v =>
+                    v.col("body", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        linked_text(mut v, "text", x.clean_text, body(), .Some(.Edit(Pick { side: .Owe, id: x.id.clone() })))
+                        if old { v.text("old", "On Today for ${x.rolled_days} days. Take it off?", v.style(ink(13.0, ui.FACE_REGULAR, amber()))) }
+                    }
+                    carried(mut v, x)
+                    text_button(mut v, "keep", "Keep", "K", false, .Keep(x.id.clone()))
+                    text_button(mut v, "off", "Not today", "N", old, .NotToday(x.id.clone()))
+                }
+                row_menu(mut v, .Owe, x.id)
+            }
+            v.row("all", ui.Box { gap: 8.0 }) { mut v =>
+                text_button(mut v, "keep", "Keep all", "", true, .KeepAll)
+                text_button(mut v, "skip", "Skip for today", "", false, .KeepAll)
+            }
+        }
+    }
+}
+
+// ---- today ----
+
+struct Group { at: i64, items: Vec<brain.Item> }
+
+const BASE_HOUR: f32 = 46.0
+const LABEL_W: f32 = 34.0
+const MEET_W: f32 = 104.0
+
+priv fn today_pane(mut v: ui.View<Msg>, a: App) {
+    let (loose, timed, done) = a.today_parts()
+    let inner = TODAY_W - 2.0 * 14.0
+    v.scroll("today", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 16.0 } }) { mut v =>
+        let all = a.today.len()
+        v.stack("vessel", ui.Box { h: .Fixed(92.0) }) { mut v =>
+            vessel(mut v, "today", if all == 0 { 0.06 } else { 0.1 + 0.78 * done.len().to_f32() / all.to_f32() }, false, a.liquid, inner, 92.0)
+            v.col("words", ui.Box { gap: 2.0, pad: ui.Insets.xy(15.0, 12.0) }) { mut v =>
+                v.text("t", "Must get done today", v.style(ink(14.0, ui.FACE_SEMIBOLD, paper())))
+                v.row("n", ui.Box { gap: 6.0, align: .Baseline }) { mut v =>
+                    v.text("d", "${done.len()}", v.style(ink(30.0, SERIF, paper())))
+                    v.text("of", "of $all done", v.style(ink(14.0, ui.FACE_REGULAR, paper())))
+                }
+            }
+        }
+        // The plan is measured first, because dropping an item needs to know where the hours are.
+        let groups = group(timed)
+        let plan_w = inner - LABEL_W
+        let from_minute = a.zone.ms(brain.at_time(std.time.parse_date(a.day()) ?? a.zone.local(a.now).date, 0, 0))
+        let cards: Vec<brain.Card> = []
+        let minutes: Vec<u64> = []
+        for m in a.meetings { minutes.push(minute(m.start_at, from_minute)); minutes.push(minute(m.end_at, from_minute)) }
+        for g in groups {
+            let tall: f32 = 30.0
+            for x in g.items { tall += lines_in(mut v, x.clean_text, ui.Font.sized(14.0, ui.FACE_REGULAR), card_w(a, g, plan_w) - 62.0).to_f32() * 18.0 + 15.0 }
+            minutes.push(minute(g.at, from_minute))
+            cards.push(brain.Card { minute: minute(g.at, from_minute), height: tall })
+        }
+        let (h0, h1) = brain.plan_hours(minutes)
+        let p = brain.plan(h0, h1, BASE_HOUR, cards)
+        if !loose.is_empty() {
+            v.text("no_time", "No time set. Drag onto an hour.", v.style(head()))
+            v.col("loose", ui.Box { gap: 2.0 }) { mut v =>
+                for x in loose { drag_row(mut v, a, x, p, inner) }
+            }
+        }
+        if groups.len() > 0 && a.edit is .Some(_) { for x in timed { if editing(a, .Today, x.id) { editor(mut v, a, x.id, inner) } } }
+        v.stack("plan", ui.Box { h: .Fixed(p.height + 4.0) }) { mut v => plan_view(mut v, a, p, groups, from_minute, inner) }
+    }
+}
+
+priv fn minute(at: i64, from: i64) -> u64 { std.num.clamp((at - from) / 60_000, 0, 1439).to_u64() }
+
+priv fn group(timed: Vec<brain.Item>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for x in timed {
+        let at = x.due_at ?? continue
+        let n = out.len()
+        if n > 0 && out[n - 1].at == at { out[n - 1].items.push(x.clone()) } else { out.push(Group { at, items: [x.clone()] }) }
+    }
+    out
+}
+
+/// A card is wide unless a meeting is beside it.
+priv fn card_w(a: App, g: Group, plan_w: f32) -> f32 {
+    for m in a.meetings { if m.start_at < g.at + 90 * 60_000 && m.end_at > g.at - 15 * 60_000 { return plan_w - MEET_W - 6.0 } }
+    plan_w
+}
+
+/// A press that does not move is a click, so it edits. A press that moves drags the item to an hour.
+priv fn drag_to(a: App, x: brain.Item, p: brain.Plan, e: ui.DragEvent) -> Option<Msg> {
+    let far = std.f32.abs(e.x - e.start_x) + std.f32.abs(e.y - e.start_y) > 5.0
+    let over = a.plan_at
+    let inside = e.x >= over.x && e.x <= over.right() && e.y >= over.y && e.y <= over.bottom()
+    let hour = p.hour_at(e.y - over.y)
+    match e.kind {
+        .Move => if far && inside { .Some(.Drag { id: x.id.clone(), hour }) } else if a.drag is .Some(_) { .Some(.DragOff) } else { .None }
+        .End => if !far { .Some(.Edit(Pick { side: .Today, id: x.id.clone() })) } else if inside { .Some(.Drop { id: x.id.clone(), hour }) } else { .Some(.DragOff) }
+        .Cancel => .Some(.DragOff)
+        _ => .None
+    }
+}
+
+priv fn drag_row(mut v: ui.View<Msg>, a: App, x: brain.Item, p: brain.Plan, room: f32) {
+    if editing(a, .Today, x.id) { editor(mut v, a, x.id, room); return }
+    v.row(x.id, ui.Box { gap: 10.0, style: v.style(row_style(a, .Today, x.id)) }) { mut v =>
+        check_box(mut v, x)
+        drag_text(mut v, a, x, p)
+        carried(mut v, x)
+        if x.due_at is .Some(at) { v.text("due", brain.due_text(at, x.due_has_time, a.day(), a.zone), v.style(ink(13.0, ui.FACE_REGULAR, amber()))) }
+    }
+    row_menu(mut v, .Today, x.id)
+}
+
+priv fn drag_text(mut v: ui.View<Msg>, a: App, x: brain.Item, p: brain.Plan) {
+    let held = if a.drag is .Some(d) { d.0 == x.id } else { false }
+    v.text_box("text", x.clean_text, .Fill, .Hug, v.style(ui.Style { opacity: if held { 0.45 } else { 1.0 }, ..ink(14.0, ui.FACE_REGULAR, if x.status == brain.Status.Done { quiet() } else { paper() }) }))
+    v.on_click(.Edit(Pick { side: .Today, id: x.id.clone() }))
+    v.on_drag { e => drag_to(a, x, p, e) }
+}
+
+priv fn plan_view(mut v: ui.View<Msg>, a: App, p: brain.Plan, groups: Vec<Group>, midnight: i64, inner: f32) {
+    let y: f32 = 0.0
+    for i in 0..p.hours.len() {
+        let h = p.from_hour + i
+        let over = if a.drag is .Some(d) { d.1 == h } else { false }
+        if over { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(LABEL_W, y, inner - LABEL_W, p.hours[i]), radius: 8.0, fill: ui.Color.from_rgb(0x5A2230, 0.8) }) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, inner, 1.0), fill: hairline(a.look.contrast) })
+        y += p.hours[i]
+    }
+    y = 0.0
+    for i in 0..p.hours.len() {
+        let h = p.from_hour + i
+        v.col("h$h", ui.Box { w: .Hug, pad: ui.Insets { top: y + 5.0 } }) { mut v => v.text("t", "${if h % 12 == 0 { 12 } else { h % 12 }}${if h < 12 { "a" } else { "p" }}", v.style(ink(12.0, ui.FACE_MONO, quiet()))) }
+        y += p.hours[i]
+    }
+    for m in a.meetings {
+        let top = p.y(minute(m.start_at, midnight))
+        let tall = std.num.max(p.y(minute(m.end_at, midnight)) - top - 2.0, 22.0)
+        let tone = a.hue(m.id)
+        v.col("m${m.id}", ui.Box { w: .Hug, pad: ui.Insets { left: LABEL_W, top } }) { mut v =>
+            v.col("b", ui.Box { w: .Fixed(MEET_W), h: .Fixed(tall), style: v.style(ui.Style { radius: 6.0, clip_children: true, pad: ui.Insets.xy(8.0, if tall < 30.0 { 2.0 } else { 5.0 }), bg: .Some(hue_dark(tone)), border_w: 1.0, border: .Some(hue(tone).with_alpha(0.55)) }) }) { mut v =>
+                v.text_box("t", m.title, .Fill, .Fill, v.style(ink(13.0, ui.FACE_REGULAR, paper())))
+            }
+        }
+    }
+    let now = minute(a.now, midnight)
+    if now >= p.from_hour * 60 && now < (p.from_hour + p.hours.len()) * 60 {
+        // A child, so it is drawn over the meetings.
+        v.col("now", ui.Box { w: .Hug, pad: ui.Insets { left: LABEL_W - 4.0, top: p.y(now) } }) { mut v =>
+            v.rect("line", ui.Box { w: .Fixed(inner - LABEL_W + 4.0), h: .Fixed(2.0), style: v.style(ui.Style { radius: 1.0, bg: .Some(red()) }) })
+        }
+    }
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let w = card_w(a, g, inner - LABEL_W)
+        let many = g.items.len() > 1
+        v.col("g${g.at}", ui.Box { w: .Hug, pad: ui.Insets { left: inner - w, top: p.tops[i] + 1.0 } }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(w), style: v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.from_rgb(0x382B32, 1.0)), border_w: 1.0, border: .Some(if many { ui.Color.from_rgb(0x8F6A45, 1.0) } else { light(0.2) }), pad: ui.Insets { left: 3.0, top: 6.0, right: 3.0, bottom: 2.0 } }) }) { mut v =>
+                v.row("top", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.text("t", a.clock(g.at), v.style(ink(13.0, ui.FACE_SEMIBOLD, amber())))
+                    v.spacer("gap", .Fill, .Fixed(1.0))
+                    if many { v.text("n", "${g.items.len()} due together", v.style(ink(13.0, ui.FACE_REGULAR, amber()))) }
+                    else if g.at < a.now && g.items.any(|x| x.status == brain.Status.Open) { v.text("n", "Past due", v.style(ink(13.0, ui.FACE_REGULAR, amber()))) }
+                }
+                for x in g.items {
+                    let st = row_style(a, .Today, x.id)
+                    st.pad = ui.Insets.xy(7.0, 6.0)
+                    v.row(x.id, ui.Box { gap: 9.0, style: v.style(st) }) { mut v => check_box(mut v, x); drag_text(mut v, a, x, p) }
+                    row_menu(mut v, .Today, x.id)
+                }
+            }
+        }
+    }
+}
+
+// ---- find ----
+
+const INDEX_W: f32 = 250.0
+
+priv fn find(mut v: ui.View<Msg>, a: App, room: f32) {
+    let looking = !brain.trimmed(a.filter).is_empty()
+    v.row("find", ui.Box { h: .Fill, gap: 22.0, pad: ui.Insets { left: PAD, right: PAD } }) { mut v =>
+        v.col("index", ui.Box { w: .Fixed(INDEX_W), h: .Fill, gap: 10.0 }) { mut v =>
+            v.row("filter", ui.Box {}) { mut v => boxed_slot(mut v, a, FILTER_BOX, a.filter, "Find anything", a.main_box) }
+            v.scroll("names", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+                let parts: [Vec<brain.Hit>; 3] = [[], [], []]
+                for h in a.hits { parts[if h.entity.kind == brain.TagKind.Person { 0u64 } else if a.only_tag(h.entity) { 2u64 } else { 1u64 }].push(h.clone()) }
+                for (i, name, add, id) in [(0u64, "People", "Add a person", "f:person"), (1, "Projects", "Add a project", "f:project"), (2, "Tags", "", "")] {
+                    // While searching, only what was found is listed.
+                    if parts[i].is_empty() && (looking || add.is_empty()) { continue }
+                    v.text(name, "$name, ${parts[i].len()}", v.style(head()))
+                    for h in parts[i] { entity_row(mut v, a, h) }
+                    if !looking && !add.is_empty() { new_entity_row(mut v, a, id, add) }
+                    v.spacer("after$name", .Fill, .Fixed(12.0))
+                }
+                if !a.hit_notes.is_empty() {
+                    v.text("Notes", "Notes and actions, ${a.hit_notes_all}", v.style(head()))
+                    for x in a.hit_notes { note_row(mut v, a, x) }
+                    if a.hit_notes_all > a.hit_notes.len() { text_button(mut v, "more", "Show more", "", false, .More) }
+                    v.spacer("afterNotes", .Fill, .Fixed(12.0))
+                }
+                if !a.hit_done.is_empty() {
+                    v.text("Work", if looking { "Work complete, ${a.hit_done_all}" } else { "Work complete" }, v.style(head()))
+                    for x in a.hit_done { note_row(mut v, a, x) }
+                    if looking && a.hit_done_all > a.hit_done.len() { text_button(mut v, "more done", "Show more", "", false, .More) }
+                    if !looking { text_button(mut v, "all done", "Show all ${a.hit_done_all}", "⌘5", false, .Go(.Work)) }
+                    v.spacer("afterWork", .Fill, .Fixed(12.0))
+                }
+                if !a.hit_meetings.is_empty() {
+                    v.text("Meetings", "Meetings, ${a.hit_meetings.len()}", v.style(head()))
+                    for m in a.hit_meetings { find_row(mut v, a, "meeting/${m.id}", m.title, [if m.day == a.day() { "Today, ${a.clock(m.start_at)}" } else { brain.due_text(m.start_at, true, a.day(), a.zone) }]) }
+                    v.spacer("afterMeetings", .Fill, .Fixed(12.0))
+                }
+                if looking { new_entity_row(mut v, a, "f:person", "Add as a person"); new_entity_row(mut v, a, "f:project", "Add as a project") }
+            }
+        }
+        if !a.person.is_empty() {
+            let wide = room - INDEX_W - 22.0 - 2.0 * PAD
+            v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => if a.has_record() { record(mut v, a, wide) } else { found_page(mut v, a, wide) } }
+        } else if looking { v.text("none", "Nothing matches. Press Enter to add it as a person.", v.style(small())) }
+    }
+}
+
+priv fn new_entity_row(mut v: ui.View<Msg>, a: App, id: str, label: str) {
+    if editing(a, .Page, id) { editor(mut v, a, id, INDEX_W); return }
+    v.row(id, ui.Box { style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 7.0), hover_bg: .Some(light(0.06)) }) }) { mut v => v.text("t", label, v.style(ink(14.0, ui.FACE_REGULAR, quiet()))) }
+    v.on_click(.Edit(Pick { side: .Page, id: id.clone() }))
+}
+
+/// One result: a name, and small lines under it with the typed words highlighted.
+priv fn find_row(mut v: ui.View<Msg>, a: App, key: str, name: str, under: Vec<str>) {
+    let on = a.person == key
+    let st = ui.Style { radius: 9.0, pad: ui.Insets.xy(10.0, 7.0), bg: if on { .Some(ui.Color.from_rgb(0x4A1D29, 1.0)) } else { .None }, hover_bg: .Some(if on { ui.Color.from_rgb(0x4A1D29, 1.0) } else { light(0.06) }), border_w: 1.0, border: .Some(if on { ui.Color.from_rgb(0xA83A4C, 1.0) } else { ui.Color.clear() }) }
+    v.col(key, ui.Box { gap: 3.0, style: v.style(st) }) { mut v =>
+        marked(mut v, "n", name, a.filter, ink(14.0, ui.FACE_MEDIUM, paper()), INDEX_W - 24.0)
+        for i in 0..under.len() { if !under[i].is_empty() { marked(mut v, "w$i", under[i], a.filter, small(), INDEX_W - 24.0) } }
+    }
+    v.on_click(.Person(key.clone()))
+}
+
+/// Under a name: why it matched. If the name itself did, a person's team, a project's line or how often a tag is used.
+priv fn entity_row(mut v: ui.View<Msg>, a: App, h: brain.Hit) {
+    let e = h.entity
+    let key = brain.entity_key(tag_of(e))
+    let tag = a.only_tag(e)
+    let under: Vec<str> = []
+    for i in 0..std.num.min(2, h.lines.len()) { under.push("${h.lines[i].label}: ${brain.excerpt(h.lines[i].value, a.filter)}") }
+    if under.is_empty() { under.push(if e.kind == brain.TagKind.Person { team_of(e) } else if tag { a.used(key) } else { e.role.clone() }) }
+    find_row(mut v, a, key, if tag { "#${e.slug}" } else { e.name }, under)
+}
+
+pub fn team_of(e: brain.Entity) -> str {
+    for d in e.details { if brain.fold(d.label) == "team" { return d.value.clone() } }
+    ""
+}
+
+priv fn note_row(mut v: ui.View<Msg>, a: App, x: brain.Item) {
+    let done = x.status == brain.Status.Done
+    let under = brain.due_text(if done { x.done_at ?? x.created_at } else { x.created_at }, false, a.day(), a.zone)
+    if under.is_empty() { under = "Today" }
+    if done { under = "Done $under" }
+    for t in x.tags { under.push(", ${if t.kind == brain.TagKind.Person { "@" } else { "#" }}${a.entity(brain.entity_key(t)).name}") }
+    find_row(mut v, a, "note/${x.id}", brain.excerpt(x.clean_text, a.filter), [under])
+}
+
+/// A note or a meeting that was found.
+priv fn found_page(mut v: ui.View<Msg>, a: App, room: f32) {
+    if a.person.starts_with("meeting/") {
+        let .Some(m) = a.meeting(a.person[8..a.person.len()]) else { return }
+        v.text_box("name", m.title, .Fill, .Hug, v.style(ink(22.0, ui.FACE_SEMIBOLD, paper())))
+        v.text("when", "${brain.day_text(m.day)}, ${a.clock(m.start_at)} to ${a.clock(m.end_at)}", v.style(ink(14.0, ui.FACE_REGULAR, quiet())))
+        let who: Vec<brain.Tag> = []
+        for p in m.people { who.push(brain.Tag { kind: .Person, slug: p.clone() }) }
+        if !who.is_empty() { tag_chips(mut v, a, who, room) }
+        v.spacer("s1", .Fill, .Fixed(8.0))
+        v.text("notes", if a.about.is_empty() { "No notes from this meeting" } else { "Notes and actions, ${a.about.len()}" }, v.style(head()))
+    } else {
+        for x in a.about {
+            v.text("when", "Saved ${brain.day_text(x.created_day)}, ${a.clock(x.created_at)}", v.style(head()))
+            if x.done_at is .Some(at) && x.status == brain.Status.Done { v.text("done", "Done ${brain.day_text(a.zone.day(at))}, ${a.clock(at)}", v.style(head())) }
+        }
+    }
+    for x in a.about { item_row(mut v, a, x, RowKind { side: .Page, tags: true, from: a.person.starts_with("note/"), pin: true, room }) }
+    v.spacer("end", .Fill, .Fixed(18.0))
+}
+
+priv fn record(mut v: ui.View<Msg>, a: App, room: f32) {
+    let e = a.entity(a.person)
+    let fields: Vec<(str, str, str, ui.Style)> = [("f:name", e.name.clone(), "Name", ink(22.0, ui.FACE_SEMIBOLD, paper())), ("f:role", e.role.clone(), "Add a role", ink(14.0, ui.FACE_REGULAR, quiet()))]
+    for (id, text, hint, st) in move fields {
+        if editing(a, .Page, id) { editor(mut v, a, id, room); continue }
+        v.row(id, ui.Box { style: v.style(row_style(a, .Page, id)) }) { mut v => v.text_box("t", if text.is_empty() { hint } else { text }, .Fill, .Hug, v.style(st)); v.on_click(.Edit(Pick { side: .Page, id: id.clone() })) }
+        row_menu(mut v, .Page, id)
+    }
+    for i in 0..e.details.len() {
+        let id = "f:$i"
+        if editing(a, .Page, id) { editor(mut v, a, id, room); continue }
+        v.row(id, ui.Box { gap: 12.0, style: v.style(row_style(a, .Page, id)) }) { mut v =>
+            v.text_box("l", e.details[i].label, .Fixed(96.0), .Hug, v.style(ink(14.0, ui.FACE_REGULAR, quiet())))
+            v.on_click(.Edit(Pick { side: .Page, id: id.clone() }))
+            linked_text(mut v, "v", e.details[i].value, body(), .Some(.Edit(Pick { side: .Page, id: id.clone() })))
+        }
+        row_menu(mut v, .Page, id)
+    }
+    new_row(mut v, a, "f:+", "Add a detail", room)
+    if !a.about.is_empty() {
+        v.spacer("s1", .Fill, .Fixed(8.0))
+        v.text("notes", "Notes and actions, ${a.about.len()}", v.style(head()))
+        for x in a.about { item_row(mut v, a, x, RowKind { side: .Page, from: true, pin: true, room }) }
+    }
+    let first = for w in e.name.split(" ") { break w.clone() } else { "" }
+    new_row(mut v, a, "f:note", "Add a note about ${if e.kind == brain.TagKind.Person { first } else { e.name.clone() }}", room)
+    v.spacer("end", .Fill, .Fixed(18.0))
+}
+
+priv fn new_row(mut v: ui.View<Msg>, a: App, id: str, label: str, room: f32) {
+    if editing(a, .Page, id) { editor(mut v, a, id, room); return }
+    let st = row_style(a, .Page, id)
+    if a.pick is .Some(p) && p.id == id {} else { st.border = .Some(light(0.2)) }
+    v.row(id, ui.Box { w: .Hug, style: v.style(st) }) { mut v => v.text("t", label, v.style(ink(14.0, ui.FACE_REGULAR, quiet()))) }
+    v.on_click(.Edit(Pick { side: .Page, id: id.clone() }))
+}
+
+// ---- help ----
+
+/// The keys that work right now. Each one can also be clicked.
+pub fn hint_list(a: App) -> Vec<(str, str, Msg)> {
+    let main = Win.Main
+    if a.menu is .Some(_) { return [("↑ ↓", "Choose", .Press { win: main, key: .Down }), ("Enter", "Do it", .Press { win: main, key: .Enter }), ("Esc", "Close", .MenuOff)] }
+    if a.edit is .Some(e) && e.side != Side.Panel { return [("Enter", "Save", .Save), ("⇧Enter", "New line", .Hold), ("Esc", "Cancel", .Cancel)] }
+    if a.main_box == FILTER_BOX { return [("↑ ↓", "Choose", .Press { win: main, key: .Down }), ("Enter", "Open", .Hold), ("Esc", "Clear", .Hold)] }
+    if a.main_box == MAIN_BOX && !a.draft.is_empty() {
+        if !a.offers.is_empty() { return [("Enter", "Add", .Offer(a.offer)), ("↑ ↓", "Choose", .Hold), ("Esc", "Close", .Hold)] }
+        return [("Enter", "Save", .Hold), ("⌘Enter", "Save to Today", .Hold), ("⌘T", "Action or Fact", .Kind), ("⇧Enter", "New line", .Hold)]
+    }
+    if a.pick is .Some(p) && p.side != Side.Panel {
+        let id = p.id.clone()
+        if id.starts_with("f:") { return [("Enter", "Edit", .Edit(p.clone())), ("⌘C", "Copy", .Press { win: main, key: .Cmd('c') }), ("← →", "Column", .Press { win: main, key: .Right })] }
+        if p.side == Side.Owe && !a.review.is_empty() { return [("K", "Keep", .Keep(id.clone())), ("N", "Not today", .NotToday(id)), ("E", "Edit", .Edit(p.clone()))] }
+        let out: Vec<(str, str, Msg)> = [("E", "Edit", .Edit(p.clone()))]
+        if a.item(id) is .Some(x) && x.kind == brain.Kind.Action { out.push(("Space", "Done", .Check(id.clone()))); out.push(("T", "Today", .Pin(id.clone()))) }
+        if p.side == Side.Today { out.push(("⌥↑ ⌥↓", "15 min", .Press { win: main, key: .Later })) }
+        out.push(("S", if a.item(id) is .Some(y) && y.kind == brain.Kind.Action { "Make it a fact" } else { "Make it an action" }, .Switch(id.clone())))
+        out.push(("M", "Menu", .Press { win: main, key: .Ch('m') }))
+        out.push(("← →", "Column", .Press { win: main, key: .Right }))
+        return out
+    }
+    [("⌘K", "Capture", .Type(MAIN_BOX)), ("↑ ↓", "Pick an item", .Press { win: main, key: .Down }), ("⌘[", "Back", .Back), ("⌘F", "Find anything", .Go(.Find))]
+}
+
+priv fn hints(mut v: ui.View<Msg>, a: App) {
+    v.row("hints", ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(PAD - 6.0, 0.0) }) { mut v =>
+        let n: u64 = 0
+        for (key, name, msg) in hint_list(a) { n += 1; hint(mut v, "h$n", key, name, msg.clone()) }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        hint(mut v, "all", "⌘/", "All keys", .Keys)
+        v.text("version", VERSION, v.style(ink(12.0, ui.FACE_MONO, quiet())))
+    }
+}
+
+priv fn hint(mut v: ui.View<Msg>, id: str, key: str, name: str, move msg: Msg) {
+    v.row(id, ui.Box { w: .Hug, gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(light(0.08)) }) }) { mut v =>
+        cap(mut v, "k", key)
+        v.text("n", name, v.style(small()))
+    }
+    v.on_click(move msg)
+}
+
+const SHEET: str = "Anywhere|⌃⌥Space|Open or close the panel
+Anywhere|⌘K|Go to the capture field
+Anywhere|⌘1 to ⌘5|Stream, Ask Brain, Meetings, Find, Work Complete
+Anywhere|⌘,|Connections
+Anywhere|⌘[ and ⌘]|Back and forward
+Anywhere|⌘F|Find anything
+Anywhere|⌘Z|Undo the last change to a row
+Anywhere|Esc|Close what is open, or clear the field
+Capture|Enter|Save
+Capture|⇧Enter|New line
+Capture|⌘Enter|Save and pin to Today
+Capture|@ # ~|Suggest a person, project or meeting
+Capture|Enter or Tab|Add the suggestion that is lit
+Capture|⌘T|Switch between Action and Fact
+On an item|↑ ↓ ← →|Move between items and columns
+On an item|Space|Check or uncheck
+On an item|E or Enter|Edit
+On an item|T|Pin to Today or unpin
+On an item|S|Move to the other list, or drag it there
+On an item|R|Remind me
+On an item|⌘C|Copy as Markdown
+On an item|M|Open the menu
+On a Today item|⌥↑ ⌥↓|Move by 15 minutes
+While editing|Enter, ⇧Enter|Save, new line
+While editing|Esc|Drop the change"
+
+priv fn key_sheet(mut v: ui.View<Msg>, a: App) {
+    v.stack("sheet", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        bind_keys(mut v, a, .Main)
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) }) })
+        v.on_click(.Keys)
+        v.decorative()
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+            v.col("keys", ui.Box { w: .Fixed(530.0), gap: 2.0, style: v.style(ui.Style { overlay: true, radius: 14.0, pad: ui.Insets.all(20.0), bg: .Some(ui.Color.from_rgb(0x271C22, 1.0)), border_w: 1.0, border: .Some(light(0.2)), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5 }) }) { mut v =>
+                v.text("title", "Every key", v.style(ink(22.0, SERIF, paper())))
+                let last = ""
+                let n: u64 = 0
+                for l in SHEET.split("\n") {
+                    let f = l.split("|")
+                    n += 1
+                    v.row("k$n", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        v.text_box("w", if f[0] == last { "" } else { f[0] }, .Fixed(112.0), .Hug, v.style(small()))
+                        v.row("c", ui.Box { w: .Fixed(124.0) }) { mut v => cap(mut v, "k", f[1]) }
+                        v.text("d", f[2], v.style(ink(13.0, ui.FACE_REGULAR, paper())))
+                    }
+                    last = f[0].clone()
+                }
+            }
+        }
+    }
+}

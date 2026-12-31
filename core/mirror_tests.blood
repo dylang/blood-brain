@@ -1,0 +1,116 @@
+namespace brain
+
+const M: str = "\n<!-- brain v1 "
+
+fn page_state() -> State {
+    let s = State.new()
+    let log: Vec<Entry> = []
+    note(mut log, .DayRolled(Rolled { day: "2026-12-28", start_at: NOW - 1000 }))
+    note(mut log, .EntityUpsert(Entity { slug: "maya", kind: .Person, name: "Maya Lindqvist", role: "IT" }))
+    note(mut log, .MeetingNotes(Meeting { id: "m", title: "Standup / weekly", day: "2026-12-28", start_at: NOW, end_at: NOW + 1_800_000, people: ["maya"] }))
+    let a = item("a", "Send the plan\n\n- part one\n  part two")
+    a.today_date = .Some("2026-12-28")
+    a.due_at = .Some(NOW)
+    a.due_has_time = true
+    a.rolled_days = 2
+    a.tags = [Tag { kind: .Person, slug: "maya" }]
+    let b = item("b", "Call _(now)_ <!-- id:zzz -->")
+    b.today_date = .Some("2026-12-28")
+    b.sort_key = 1
+    let c = item("c", "Maya is out")
+    c.kind = .Fact
+    c.meeting_id = .Some("m")
+    for x in [a, b, c] { note(mut log, .ItemUpsert(x.clone())) }
+    for e in log { let _ = s.apply(e) }
+    s
+}
+
+fn edits(s: State, page: Page, from: str, to: str) -> Result<Vec<Edit>, Unclear> {
+    let file = stamped(s.render(sample_zone(), page), s.last)
+    assert file.contains(from)
+    match read_stamp(file.replace(from, to)) {
+        .Edited { body, clock, sum } => { assert clock == s.last; read_edits(s, sample_zone(), page, body, sum) },
+        .Untouched => .Ok([]),
+        .NoStamp => .Err(.NoStamp),
+    }
+}
+
+test "today's page reads well and gives nothing back unless it changed" {
+    let s = page_state()
+    let text = s.render(sample_zone(), .Today)
+    assert text == "# Today: Monday, December 28, 2026\n\n- [ ] Send the plan _(10:42 AM, carried 2 days)_ <!-- id:a -->\n\n  - part one\n    part two\n- [ ] Call _(now)_ <!-- id:zzz --> <!-- id:b -->\n"
+    for p in s.all_pages() {
+        let file = stamped(s.render(sample_zone(), p), s.last)
+        assert read_stamp(file) == FileState.Untouched && read_stamp(file.replace("\n", "\r\n")) == FileState.Untouched
+    }
+}
+
+test "clear edits become changes" {
+    let s = page_state()
+    let line = "- [ ] Call _(now)_ <!-- id:zzz --> <!-- id:b -->\n"
+    assert edits(s, .Today, "- [ ] Call", "- [x] Call") == Result.Ok([Edit.Done { id: "b", done: true }])
+    assert edits(s, .Today, "Send the plan", "Send it all") == Result.Ok([Edit.Text { id: "a", text: "Send it all\n\n- part one\n  part two" }])
+    assert edits(s, .Today, "part two", "part 2") == Result.Ok([Edit.Text { id: "a", text: "Send the plan\n\n- part one\n  part 2" }])
+    assert edits(s, .Today, line, "") == Result.Ok([Edit.OffToday("b")])
+    assert edits(s, .Today, line, "$line- [x] New one\n- Plain\n") == Result.Ok([Edit.New { text: "New one", action: true, done: true }, Edit.New { text: "Plain", action: false, done: false }])
+    // Order and blank lines carry no meaning.
+    assert edits(s, .Today, "- [ ] Call", "\n\n- [ ] Call") == Result.Ok([])
+    assert edits(s, .Meeting("m"), "Maya is out", "Maya is back") == Result.Ok([Edit.Text { id: "c", text: "Maya is back" }])
+}
+
+test "an unclear edit is never guessed at" {
+    let s = page_state()
+    let line = "- [ ] Call _(now)_ <!-- id:zzz --> <!-- id:b -->\n"
+    let day = Page.Day("2026-12-28")
+    assert edits(s, .Today, " <!-- id:a -->", "") == Result.Err(Unclear.LostId)
+    assert edits(s, .Today, "id:a ", "id:q ") == Result.Err(Unclear.UnknownId)
+    assert edits(s, .Today, line, "$line$line") == Result.Err(Unclear.SameIdTwice)
+    assert edits(s, .Today, "- [ ] Call", "- Call") == Result.Err(Unclear.BoxChanged)
+    assert edits(s, .Today, "10:42 AM", "11:00 AM") == Result.Err(Unclear.DetailsChanged)
+    assert edits(s, .Today, "# Today", "# My day") == Result.Err(Unclear.OtherTextChanged)
+    assert edits(s, .Today, M, "\n") == Result.Err(Unclear.NoStamp)
+    assert edits(s, day, line, "") == Result.Err(Unclear.LineRemoved)
+    assert edits(s, .Entity("person/maya"), "IT", "HR") == Result.Err(Unclear.NotAllowed)
+    // The app cannot rebuild the page the edit started from.
+    let other = page_state()
+    let _ = other.apply(Entry { hlc: next_clock(other.last, NOW, "mac"), change: .ItemDone(SetDone { id: "a", done: true, at: NOW }) })
+    assert read_edits(other, sample_zone(), .Today, "x", 1) == Result.Err(Unclear.OldCopyDiffers)
+}
+
+test "edits become log changes that do what was meant" {
+    let s = page_state()
+    let edits: Vec<Edit> = [
+        .Done { id: "a", done: true }, .Text { id: "b", text: "Call @maya" }, .Text { id: "c", text: "Maya is out" }, .OffToday("b")
+        .New { text: "call @maya at 3pm", action: false, done: false }, .New { text: "Kiln is hot", action: true, done: true }
+    ]
+    let changes = s.changes_for(edits, .Today, NOW, sample_zone(), s.last)
+    let clock = s.last.clone()
+    for c in changes { let _ = s.apply(Entry { hlc: next_clock(s.last, NOW, "mac"), change: c.clone() }) }
+    assert s.items.len() == 5 && changes.len() == 6
+    // The app stopped before it rewrote the file, so the same edits come again.
+    for c in s.changes_for(edits, .Today, NOW + 5, sample_zone(), clock) { let _ = s.apply(Entry { hlc: next_clock(s.last, NOW, "mac"), change: c.clone() }) }
+    assert s.items.len() == 5
+    let .Some(b) = s.items.lookup("b") else { assert false; return }
+    assert b.clean_text == "Call @maya" && b.tags.len() == 1 && b.today_date is .None
+    assert changes[1] == Change.TitleLost(LostTitle { id: "b", text: "Call _(now)_ <!-- id:zzz -->" })
+    let titles: Vec<str> = []
+    for x in s.on_today("2026-12-28") { titles.push(x.clean_text.clone()) }
+    assert std.text.join(titles, "|") == "Call Maya Lindqvist at 3pm|Send the plan\n\n- part one\n  part two|Kiln is hot"
+}
+
+test "file names stay inside the vault and never clash" {
+    let s = page_state()
+    assert s.path(.Meeting("m")) == Option.Some("meetings/2026-12-28-standup-weekly.md")
+    let twin = Meeting { id: "a", title: "Standup: weekly", day: "2026-12-28", start_at: NOW, end_at: NOW }
+    let _ = s.apply(Entry { hlc: next_clock(s.last, NOW, "mac"), change: .MeetingNotes(twin.clone()) })
+    twin.title = "Renamed"
+    let _ = s.apply(Entry { hlc: next_clock(s.last, NOW, "mac"), change: .MeetingNotes(twin) })
+    assert s.path(.Meeting("m")) == Option.Some("meetings/2026-12-28-standup-weekly.md")
+    assert s.path(.Meeting("a")) == Option.Some("meetings/2026-12-28-standup-weekly-2.md")
+    for slug in ["../../etc/passwd", "a_b", "a-b", ""] {
+        let _ = s.apply(Entry { hlc: next_clock(s.last, NOW, "mac"), change: .EntityUpsert(person(slug, slug, "", [])) })
+    }
+    assert s.path(.Entity("person/../../etc/passwd")) == Option.Some("entities/people/------etc-passwd.md")
+    assert s.path(.Entity("person/a_b")) != s.path(.Entity("person/a-b"))
+    assert s.path(.Day("2026-12-28")) == Option.Some("items/2026-12/2026-12-28.md") && s.path(.Day("../../x")) is .None
+}

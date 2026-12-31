@@ -1,0 +1,217 @@
+/// The vault folder. The log is written and flushed first. The index and the Markdown files follow, and can always be rebuilt.
+namespace blood_brain
+
+/// A log line that cannot be read. It is kept and reported by place, never by its text.
+pub struct BadSpot { pub file: str, pub line: u64, pub why: brain.BadLine }
+
+/// A Markdown file whose edit was not clear. Yours is kept, and the app's version is beside it as `<name>.conflict.md`.
+pub struct Conflict { pub path: str, pub why: brain.Unclear }
+
+@derive(Copy, Eq, Show)
+pub enum VaultError {
+    /// A newer app wrote this log. Going on would drop what this one cannot read.
+    NewerLog
+    /// A failed write could not be undone, so nothing more is added to that file.
+    LogStuck
+    Busy
+    /// A line may hold private content. Nothing of that save was written.
+    Held
+}
+
+pub struct Vault {
+    pub dir: str
+    pub device: str
+    pub zone: brain.Zone
+    pub state: brain.State
+    pub bad: Vec<BadSpot>
+    /// Files that hold a save the power cut short. It was never confirmed, but you may want to look.
+    pub set_aside: Vec<str>
+    pub conflicts: Vec<Conflict>
+    /// False if the index could not be written. Saving still works.
+    pub search_ok: bool
+    /// Every entry added since the window last asked, edits from other editors included.
+    pub fresh: Vec<brain.Entry>
+    /// Words that must not be saved, from blocked-words.txt. `blocked_ok` is false if that file cannot be read, and then the last list still counts.
+    pub blocked: Vec<str>
+    pub blocked_ok: bool
+    stuck: bool
+    /// Items and pages that changed since `settle` last ran.
+    items: Set<str>
+    pages: Set<brain.Page>
+    indexed: str
+}
+
+/// Only one app may use a vault. Hold this for as long as it is open.
+pub fn lock_vault(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    make_private(dir)?
+    let .Some(lock) = std.sys.Fs.try_lock_path("$dir/vault")? else { fail .Busy }
+    lock
+}
+
+/// Only you can read the folder, so files inside need no mode of their own.
+priv fn make_private(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    if std.sys.Fs.stat(dir)?.mode & 0o077 != 0 {
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o700)?
+    }
+}
+
+/// Replays the log. Call `settle` next to bring the index and the Markdown files up to date.
+pub fn Vault.open(dir: str, device: str, zone: brain.Zone) -> Vault needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    make_private(dir)?
+    std.sys.Fs.make_dir_all("$dir/oplog")?
+    let (entries, bad, set_aside) = read_log(dir, device)?
+    let state = brain.State.replay(entries)
+    let pages: Set<brain.Page> = Set.new()
+    for p in move state.all_pages() { let _ = pages.insert(p) }
+    let v = Vault {
+        dir: dir.clone(), device: device.clone(), zone: zone.clone(), state, bad, set_aside, conflicts: []
+        search_ok: true, fresh: [], blocked: [], blocked_ok: true, stuck: false, items: Set.new(), pages, indexed: ""
+    }
+    v.read_blocked()
+    v
+}
+
+/// Reads the person's list of blocked words again. No file means an empty list.
+pub fn Vault.read_blocked(mut v: Vault) needs { std.sys.Fs } {
+    let path = "${v.dir}/$BLOCKED_FILE"
+    v.blocked_ok = true
+    try { v.blocked = if std.sys.Fs.exists(path)? { brain.read_blocked(std.sys.Fs.read_text(path)?) } else { [] } } catch { _ => v.blocked_ok = false }
+}
+
+priv fn read_log(dir: str, device: str) -> (Vec<brain.Entry>, Vec<BadSpot>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list("$dir/oplog")? { if e.name.ends_with(".jsonl") { names.push(e.name.clone()) } }
+    names.sort()
+    let out: Vec<brain.Entry> = []
+    let bad: Vec<BadSpot> = []
+    let set_aside: Vec<str> = []
+    for name in names {
+        let path = "$dir/oplog/$name"
+        let raw = std.sys.Fs.read(path)?
+        let own = name.starts_with("$device-")
+        let start: u64 = 0
+        let line: u64 = 0
+        while start < raw.len() {
+            let end = std.bytes.find_byte(raw.view_of(), start, raw.len(), 10)
+            // A line with no end was cut short, and was never confirmed as saved.
+            if end == raw.len() { break }
+            line += 1
+            if own && holds_zero(raw.view_of()[start..end]) && is_one_save(raw.view_of()[end + 1..raw.len()]) {
+                let aside = "$name.$start.cut"
+                std.sys.Fs.write_durable("$dir/oplog/$aside", raw.view_of()[start..raw.len()], .Stable)?
+                set_aside.push(aside)
+                break
+            }
+            let why: Option<brain.BadLine> = .Some(.NotJson)
+            if (try { Option.Some(std.text.from_utf8_slice(raw.view_of()[start..end])?) } catch { std.Malformed { .. } => .None }) is .Some(text) {
+                match brain.read_line(text) {
+                    .Ok(e) => { out.push(e); why = .None },
+                    .Err(b) => why = .Some(b),
+                }
+            }
+            if why is .Some(b) {
+                if b == brain.BadLine.NewerVersion || b == brain.BadLine.UnknownOp { fail .NewerLog }
+                bad.push(BadSpot { file: name.clone(), line, why: b })
+            }
+            start = end + 1
+        }
+        if start < raw.len() && own { cut(path, start)? }
+    }
+    (out, bad, set_aside)
+}
+
+/// A power cut can leave zeros where part of a line never reached the disk. JSON has no zeros.
+priv fn holds_zero(line: [u8]) -> bool { std.bytes.find_byte(line, 0, line.len(), 0) < line.len() }
+
+/// Whether the lines come from a single save, which gives all its entries one time. If not, something else damaged the file.
+priv fn is_one_save(rest: [u8]) -> bool {
+    let time: Option<i64> = .None
+    let start: u64 = 0
+    while start < rest.len() {
+        let end = std.bytes.find_byte(rest, start, rest.len(), 10)
+        let text = std.text.from_utf8_slice(rest[start..end]) ?? ""
+        if brain.read_line(text) is .Ok(e) {
+            let at = brain.clock_ms(e.hlc)
+            if time is .Some(t) && t != at { return false }
+            time = .Some(at)
+        }
+        start = end + 1
+    }
+    true
+}
+
+priv fn cut(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// When this returns, the changes are on disk. `settle` makes them searchable and writes the Markdown.
+pub fn Vault.save(mut v: Vault, changes: Vec<brain.Change>, now: i64) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    if changes.is_empty() { return }
+    if v.stuck { fail .LogStuck }
+    // The last gate. The window checks before this and says why, but every way in ends here.
+    for c in changes { if v.state.held_in(c, v.blocked) is .Some(_) { fail .Held } }
+    let entries: Vec<brain.Entry> = []
+    let last = v.state.last.clone()
+    let text = ""
+    for c in changes {
+        last = brain.next_clock(last, now, v.device)
+        let e = brain.Entry { hlc: last.clone(), change: c.clone() }
+        text.push(brain.write_line(e))
+        text.push("\n")
+        entries.push(e)
+    }
+    v.append(text, now)?
+    for e in entries {
+        // A changed tag or meeting also changes the page the item leaves.
+        if e.change is .ItemUpsert(x) { v.mark(.Items([x.id.clone()])) }
+        let touched = v.state.apply(e)
+        v.mark(touched)
+        if e.change is .DayRolled(_) { let _ = v.pages.insert(.Today) }
+        v.fresh.push(e.clone())
+    }
+}
+
+priv fn Vault.mark(mut v: Vault, t: brain.Touched) {
+    if t is .Nothing { return }
+    for p in move v.state.pages_for(t) { let _ = v.pages.insert(p) }
+    if t is .Items(ids) { for id in ids { let _ = v.items.insert(id.clone()) } }
+}
+
+priv fn Vault.append(mut v: Vault, text: str, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let month = std.time.format_date(std.time.utc(std.time.Timestamp { ns: now * 1_000_000 }).date)
+    let path = "${v.dir}/oplog/${v.device}-${month[0..7]}.jsonl"
+    let is_new = !std.sys.Fs.exists(path)?
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.size(fd)?
+    try {
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+        if is_new { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${v.dir}/oplog"))? }
+    } catch {
+        e => {
+            // Half a line must not stay, or the next one would be glued to it.
+            try { std.sys.Fs.truncate(fd, before)? } catch { _ => v.stuck = true }
+            fail e
+        }
+    }
+}
+
+/// Writes the midnight entry if a new day has begun. Safe to call at any time.
+pub fn Vault.roll(mut v: Vault, now: i64) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    let .Some(c) = v.state.roll_due(now, v.zone) else { return }
+    v.save([c], now)?
+}
+
+/// Updates the index and the Markdown files, and takes in edits made in another editor.
+pub fn Vault.settle(mut v: Vault, now: i64) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    v.search_ok = v.update_index()
+    v.write_pages(now)?
+    if v.items.len() > 0 { v.search_ok = v.update_index() }
+}

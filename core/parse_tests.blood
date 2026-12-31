@@ -1,0 +1,130 @@
+namespace brain
+
+/// Monday, December 28, 2026, 10:42 AM. New York, with the 2026 and 2027 clock changes.
+fn sample_zone() -> Zone {
+    Zone { changes: [
+        Shift { from_secs: std.i64.MIN, offset: -18000 },
+        Shift { from_secs: 1772953200, offset: -14400 },
+        Shift { from_secs: 1793512800, offset: -18000 },
+        Shift { from_secs: 1805007600, offset: -14400 },
+        Shift { from_secs: 1825567200, offset: -18000 },
+    ] }
+}
+const NOW: i64 = 1798472520000
+
+fn stamp(ms: i64) -> str {
+    let t = sample_zone().local(ms)
+    std.time.format_civil(t, "%m-%d %H:%M")
+}
+
+fn kind_word(k: Kind) -> str { match k { .Action => "Action", .Fact => "Fact", .Note => "Note" } }
+
+fn row(raw: str) -> str {
+    let p = parse(raw, NOW, sample_zone(), .None)
+    let tags = ""
+    for t in p.tags { tags.push(" "); tags.push(t.tag.slug) }
+    let due = if p.due is .Some(d) { "${stamp(d.at)}${if d.has_time { "" } else { " any" }}" } else { "none" }
+    let mode = if p.mode == Mode.Ask { "ask " } else { "" }
+    "$mode${kind_word(p.kind)} [${trimmed(tags)}] $due${if p.must_today { " today" } else { "" }}"
+}
+
+test "the example table in the guide" {
+    assert row("get report to @bruno by EOD today") == "Action [bruno] 12-28 18:00 today"
+    assert row("@maya-lindqvist from IT to help with #self-serve-runners") == "Fact [maya-lindqvist self-serve-runners] none"
+    assert row("send deck tomorrow at 3pm") == "Action [] 12-29 15:00"
+    assert row("follow up with @maya in 2h") == "Action [maya] 12-28 12:42 today"
+    assert row("remember: @maya is out friday") == "Fact [maya] none"
+    assert row("review budget monday") == "Action [] 01-04 18:00 any"
+    assert row("call vendor at 9am") == "Action [] 12-29 09:00"
+    assert row("mail sam@corp.com is his address") == "Fact [] none"
+    assert row("[] book room") == "Action [] none"
+    assert row("@josé-núñez owns #q1-plan.") == "Fact [josé-núñez q1-plan] none"
+    assert row("send report by 11:59pm") == "Action [] 12-28 23:59 today"
+    assert row("when Maya is back, send the report") == "Fact [] none"
+    assert row("who helps with factories?") == "ask Fact [] none"
+    assert row("Notes at https://example.com/today/5pm#q1") == "Fact [] none"
+    assert row("Open points\nWho signs?") == "Fact [] none"
+    assert row("?who\nsigns") == "ask Fact [] none"
+    assert row("Send the plan\nby 4pm today") == "Action [] 12-28 16:00 today"
+}
+
+test "edges of the date rules" {
+    assert row("pay rent in 3 days") == "Action [] 12-31 18:00 any"
+    assert row("ship by end of day") == "Action [] 12-28 18:00 today"
+    assert row("lunch at 12pm") == "Action [] 12-28 12:00 today"
+    assert row("backup at 12am") == "Action [] 12-29 00:00"
+    assert row("standup 10:42 am") == "Action [] 12-28 10:42 today"
+    // Not times: 13pm, 9:75am, a longer word, a longer number.
+    assert row("room 13pm") == "Fact [] none"
+    assert row("ratio 9:75am") == "Fact [] none"
+    assert row("the todayshow") == "Fact [] none"
+    assert row("part 1234pm") == "Fact [] none"
+    assert row("sending is fun") == "Fact [] none"
+    assert row("Ping") == "Action [] none"
+    assert row("#q1- (@maya), ~sync_1_") == "Fact [q1 maya sync_1] none"
+    assert row("@@maya @-x") == "Fact [] none"
+    assert row("") == "Fact [] none"
+}
+
+test "leap day, and days when the clocks change" {
+    let zone = sample_zone()
+    let leap = zone.ms(at_time(std.time.date(2028, 2, 28)?, 9, 0))
+    let .Some(d) = parse_due("tomorrow", leap, zone) else { assert false; return }
+    assert zone.day(d.at) == "2028-02-29"
+    // March 8, 2026: 2:30 AM does not exist. November 1, 2026: 1:30 AM happens twice.
+    let spring = zone.ms(at_time(std.time.date(2026, 3, 8)?, 2, 30))
+    assert std.time.format_time(zone.local(spring).time) == "03:30:00"
+    let autumn = zone.ms(at_time(std.time.date(2026, 11, 1)?, 1, 30))
+    assert autumn == 1793511000000
+    for h in [0u64, 1, 3, 12, 23] {
+        let t = at_time(std.time.date(2026, 3, 8)?, h, 0)
+        assert zone.local(zone.ms(t)) == t
+        let u = at_time(std.time.date(2026, 11, 1)?, h, 0)
+        assert zone.local(zone.ms(u)) == u
+    }
+}
+
+test "one key flips the guess" {
+    let p = parse("send deck tomorrow", NOW, sample_zone(), .Some(.Fact))
+    assert p.kind == Kind.Fact && p.due is .None && p.reason == "you changed it"
+    let q = parse("tea friday", NOW, sample_zone(), .Some(.Action))
+    assert q.reason == "deadline \"friday\""
+}
+
+fn known(raw: str) -> str {
+    clean(parse(raw, NOW, sample_zone(), .None)) { t => if t.slug == "maya" { .Some("Maya Lindqvist") } else { .None } }
+}
+
+test "clean text drops prefixes and names people" {
+    assert known("remember: @maya is out") == "Maya Lindqvist is out"
+    assert known("[ ] élan for #q1") == "Élan for #q1"
+    assert known("todo:") == "Todo:"
+    assert known("a\r\nb") == "A\nb"
+}
+
+test "random input never crashes, changes the text or misplaces a tag" {
+    let parts = ["@", "#", "~", "a", "é", "🧠", " ", "-", "9", ":", "pm", "today", "in 2h", "\n", "@@", "11:59pm", "eod", "漢", "www.x", "https://", "\u{a0}", "İ", "end of day", "\r"]
+    let rng = std.rand.seeded(7)
+    let zone = sample_zone()
+    let seen: u64 = 0
+    for _ in 0..20_000 {
+        let s = ""
+        for _ in 0..=rng.below(14) { s.push(parts[rng.below(parts.len())]) }
+        let p = parse(s, NOW, zone, .None)
+        assert p.raw == s
+        for t in p.tags {
+            assert std.text.lower(s[t.start + 1..t.end]) == t.tag.slug
+            seen += 1
+        }
+        let _ = clean(p) { _ => .Some("X") }
+    }
+    assert seen > 1000
+}
+
+test "IDs sort by time" {
+    let a = ulid(1000, 1, 2)
+    let b = ulid(1001, 0, 0)
+    assert a.len() == 26 && is_ulid(a) && a < b
+    assert !is_ulid("01J") && !is_ulid("0123456789ABCDEFGHJKMNPQRU")
+    assert slug_of("  Tomás  Vega (IT)") == "tomás-vega-it"
+}

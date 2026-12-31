@@ -1,0 +1,144 @@
+/// Search by anything known about a person, and the evidence for a question. Case and accents do not matter.
+namespace brain
+
+@derive(Eq)
+pub struct Found { pub label: str, pub value: str, pub note: bool }
+
+@derive(Eq)
+pub struct Hit { pub entity: Entity, pub lines: Vec<Found>, pub score: u64 }
+
+/// Each group is the plain letter, then the letters that count as it.
+const LETTERS: [str; 15] = [
+    "aàáâãäåāăą", "cçćĉċč", "dďđ", "eèéêëēĕėęě", "gĝğġģ", "hĥħ", "iìíîïĩīĭįı", "kķ",
+    "lĺļľł", "nñńņň", "oòóôõöøōŏő", "rŕŗř", "sśŝşšș", "tţťțŧ", "uùúûüũūŭůűų",
+]
+const LETTERS_2: [str; 4] = ["wŵ", "yýÿŷ", "zźżž", "jĵ"]
+
+/// Lower case without accents. Blood has no Unicode decomposition, so this covers Latin letters and loose marks.
+pub fn fold(s: str) -> str {
+    let out = ""
+    for c: u32 in std.text.lower(s).chars() {
+        if c < 128 { std.text.push_scalar(mut out, c); continue }
+        if c >= 0x300 && c <= 0x36f { continue }
+        std.text.push_scalar(mut out, plain_letter(c))
+    }
+    out
+}
+
+priv fn plain_letter(c: u32) -> u32 {
+    if c > 0x21b { return c }
+    let one = std.text.from_scalar(c)
+    for g in LETTERS { if g.contains(one) { return std.text.decode_char(g, 0).c } }
+    for g in LETTERS_2 { if g.contains(one) { return std.text.decode_char(g, 0).c } }
+    c
+}
+
+pub fn words(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c: u32 in fold(q).chars() {
+        if is_word_char(c) { std.text.push_scalar(mut word, c) }
+        else if !word.is_empty() { out.push(word); word = "" }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+priv fn has(text: str, w: str) -> bool {
+    for x in words(text) { if x.starts_with(w) { return true } }
+    false
+}
+
+/// A note ready to be searched: ` ask maya for the plan`, so a word that starts with `ma` is one plain look.
+pub struct Note { pub id: str, pub text: str, pub plain: str }
+
+pub fn note_of(id: str, text: str) -> Note { Note { id: id.clone(), text: text.clone(), plain: " ${std.text.join(words(text), " ")}" } }
+
+/// Every word typed must match the name, a detail or a linked note. Details outrank notes. `notes` is by entity key.
+pub fn find_entities(q: str, list: Vec<Entity>, notes: Map<str, Vec<Note>>) -> Vec<Hit> {
+    let ws = words(q)
+    let out: Vec<Hit> = []
+    for e in list {
+        if ws.is_empty() { out.push(Hit { entity: e.clone(), lines: [], score: 0 }); continue }
+        let known: Vec<Found> = []
+        if !e.role.is_empty() { known.push(Found { label: "Role", value: e.role.clone(), note: false }) }
+        for a in e.aliases { known.push(Found { label: "Also", value: a.clone(), note: false }) }
+        for d in e.details { known.push(Found { label: d.label.clone(), value: d.value.clone(), note: false }) }
+        if match_entity(ws, e, known, notes) is .Some(hit) { out.push(hit) }
+    }
+    if !ws.is_empty() {
+        out.sort_by { a, b =>
+            if a.score != b.score { b.score.cmp(a.score) }
+            else { fold(a.entity.name).cmp(fold(b.entity.name)) }
+        }
+    }
+    out
+}
+
+priv fn match_entity(ws: Vec<str>, e: Entity, known: Vec<Found>, notes: Map<str, Vec<Note>>) -> Option<Hit> {
+    let details: Vec<Found> = []
+    let saved: Vec<Found> = []
+    let score: u64 = 0
+    for w in ws {
+        let in_name = has(e.name, w)
+        let in_details = false
+        for f in known {
+            if has("${f.label} ${f.value}", w) {
+                in_details = true
+                if !details.contains(f) { details.push(f.clone()) }
+            }
+        }
+        if in_name { score += 5; continue }
+        if in_details { score += 3; continue }
+        let start = " $w"
+        let .Some(mine) = notes.get_view(entity_key(Tag { kind: e.kind, slug: e.slug.clone() })) else { return .None }
+        let found = for n in mine {
+            if !n.plain.contains(start) { continue }
+            let f = Found { label: "Note", value: n.text.clone(), note: true }
+            if !saved.contains(f) { saved.push(f) }
+            break true
+        } else { false }
+        if !found { return .None }
+        score += 1
+    }
+    for f in move saved { details.push(f) }
+    .Some(Hit { entity: e.clone(), lines: details, score })
+}
+
+const EVIDENCE_MAX: u64 = 12
+
+/// Words that say nothing about what is being asked.
+const SMALL: str = "a an and are at by can did do does for from has have how i in is it me my of on or our that the this to was we what when where which who why will with you"
+
+/// Up to 12 items that best match a question. A named tag counts most, then a name, then a word.
+pub fn evidence(q: str, items: [Item], entities: Vec<Entity>) -> Vec<Item> {
+    let small = SMALL.split(" ")
+    let ws: Vec<str> = []
+    for w in move words(q) { if !small.contains(w) && !ws.contains(w) { ws.push(w) } }
+    let tags: Vec<Tag> = []
+    for t in move parse_tags(q) { tags.push(t.tag.clone()) }
+    let named: Vec<Tag> = []
+    for e in entities {
+        let hit = false
+        for w in ws { if words(e.name).contains(w) { hit = true } }
+        for a in e.aliases { if ws.contains(fold(a)) { hit = true } }
+        if hit { named.push(Tag { kind: e.kind, slug: e.slug.clone() }) }
+    }
+    let ranked: Vec<(u64, i64, u64)> = []
+    for i in 0..items.len {
+        let x = items[i]
+        if x.status == Status.Archived { continue }
+        let score: u64 = 0
+        for t in x.tags {
+            if tags.contains(t) { score += 10 }
+            if named.contains(t) { score += 6 }
+        }
+        let own = words(x.clean_text)
+        for w in ws { for o in own { if o.starts_with(w) { score += 2; break } } }
+        if score > 0 { ranked.push((score, x.created_at, i)) }
+    }
+    ranked.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } }
+    let out: Vec<Item> = []
+    for r in ranked { if out.len() < EVIDENCE_MAX { out.push(items[r.2].clone()) } }
+    out
+}

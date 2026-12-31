@@ -1,0 +1,133 @@
+/// Without arguments it opens the window on invented sample data. With them it is a small command-line tool over a vault.
+namespace blood_brain
+
+const HELP: str = "usage: blood_brain             open the window on invented sample data
+       blood_brain DIR COMMAND
+  add TEXT       save a line, the way the capture field will
+  today          show today's list
+  find WORDS     search, best match first
+  done ID        check an item off
+  sync           take in edits made to the Markdown files, and rebuild anything missing
+"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
+    let args = std.os.args()
+    let play: Option<Play> = if args.len() < 2 { .None } else {
+        match args[1] {
+            "check-day" => .Some(Play { steps: workday() })
+            "check-dock" => .Some(Play { steps: dock() })
+            "check-pictures" => .Some(Play { steps: tour(), shots: if args.len() > 2 { args[2].clone() } else { "." } })
+            "check-connections" => .Some(Play { steps: links_tour(), shots: if args.len() > 2 { args[2].clone() } else { "." } })
+            _ => .None
+        }
+    }
+    if args.is_empty() || play is .Some(_) {
+        // Without a scripted check the window only opens this folder.
+        let home = (std.sys.Env.var("HOME") ?? return problem("The home folder was not found.")).clone()
+        let dir = if args.is_empty() { "$home/BloodBrain Sample" } else { args[0].clone() }
+        return try {
+            provide { ui.WindowHost, Kit, Mac, Skin, Fake, Wake, ui.desktop.DesktopSys, blood_link.Kit, objc.BlockSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+                provide { ui.desktop.Host.Live, objc.DarwinBlockRuntime } {
+                    let (tray, block) = blood_link.open_tray()
+                    defer objc.block_release(move block)
+                    provide { blood_link.AppleMac(tray), blood_link.ClaudeCode(home, "$dir/.index/claude") } { run_window(dir, true, move play)? }
+                }
+            }
+        } catch { _ => problem("The window could not be opened.") }
+    }
+    if args.len() < 2 { std.sys.Stdio.eprintln(HELP); return 2 }
+    try {
+        match args[1] {
+            "check-kills" => return check_kills(args[2], args[0], std.num.parse_u64(args[3])?)?,
+            "check-speed" => return check_speed(args[0], std.num.parse_u64(args[2])?)?,
+            "check-typing" => return check_typing(std.num.parse_u64(args[0])?)?,
+            _ => {},
+        }
+        let lock = lock_vault(args[0])?
+        defer std.sys.Fs.Lock.release(move lock)
+        run(args[0], args[1], if args.len() > 2 { std.text.join(args.slice(2, args.len()), " ") } else { "" })?
+    } catch {
+        VaultError.Busy => problem("Another copy is using this vault."),
+        VaultError.NewerLog => problem("A newer version wrote this vault. Update first. Nothing was changed."),
+        VaultError.LogStuck => problem("The last save could not be undone cleanly. Restart to repair it."),
+        VaultError.Held => problem("Not saved. The line has a word from your list of blocked words, or looks like it has a phone or account number."),
+        std.sys.IoError { path, .. } => problem("Could not read or write $path"),
+        _ => problem("That did not work."),
+    }
+}
+
+priv fn problem(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text); 1 }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn run(dir: str, command: str, rest: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, VaultError, bsqlite.Error, std.os.Errno } {
+    let now = now_ms()
+    let v = Vault.open(dir, "mac", local_zone())?
+    v.roll(now)?
+    let status: u8 = 0
+    match command {
+        "add" => {
+            let p = brain.parse(rest, now, v.zone, .None)
+            if brain.trimmed(rest).is_empty() { return problem("Nothing to save.") }
+            if p.mode == brain.Mode.Ask { return problem("That is a question. Asking is not built yet.") }
+            let (high, low) = random_pair()?
+            let x = v.state.capture(brain.ulid(now, high, low), p, now, v.zone, .None)
+            v.save([.ItemUpsert(x.clone())], now)?
+            show(v, x)?
+        },
+        "done" => {
+            if !v.state.items.contains(rest) { return problem("No item has that ID.") }
+            v.save([.ItemDone(brain.SetDone { id: rest.clone(), done: true, at: now })], now)?
+        },
+        "today" | "find" | "sync" => {},
+        _ => { std.sys.Stdio.eprintln(HELP); return 2 },
+    }
+    v.settle(now)?
+    if command == "today" { for x in v.state.on_today(v.state.rolled_to) { show(v, x)? } }
+    if command == "find" { for x in v.search(rest, 12)? { show(v, x)? } }
+    if !v.search_ok { status = problem("Saved, but search could not be updated.") }
+    for b in v.bad { status = problem("Cannot read ${b.file} line ${b.line} (${b.why}). The Markdown files are left alone until it is fixed.") }
+    for f in v.set_aside { status = problem("A save was cut short before it was confirmed. What is left of it is in oplog/$f") }
+    for c in v.conflicts { status = problem("Your edit to ${c.path} was not clear (${c.why}). Your file is kept. The app's version is beside it.") }
+    status
+}
+
+priv fn show(v: Vault, x: brain.Item) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let box = if x.kind != brain.Kind.Action { "   " } else if x.status == brain.Status.Done { "[x]" } else { "[ ]" }
+    let due = if x.due_at is .Some(at) { "  (${brain.due_text(at, x.due_has_time, v.state.rolled_to, v.zone)})" } else { "" }
+    std.sys.Stdio.write_out("$box ${x.clean_text.replace("\n", "\n    ")}$due  ${x.id}\n")?
+}
+
+pub fn random_pair() -> (u64, u64) needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(16)?
+    let (x, y): (u64, u64) = (0, 0)
+    for i in 0..8 { x = x << 8 | b[i].to_u64(); y = y << 8 | b[i + 8].to_u64() }
+    (x, y)
+}
+
+/// The Mac's time zone from 2000 to 2060. Looks at every week, then narrows each change down to the second.
+pub fn local_zone() -> brain.Zone needs { std.sys.Clock } fails { std.sys.IoError } {
+    let week: i64 = 604_800
+    let at: i64 = 946_684_800
+    let offset = offset_of(at)?
+    let changes: Vec<brain.Shift> = [brain.Shift { from_secs: std.i64.MIN, offset }]
+    while at < 2_840_140_800 {
+        let next = offset_of(at + week)?
+        if next != offset {
+            let (lo, hi) = (at, at + week)
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                if offset_of(mid)? == offset { lo = mid } else { hi = mid }
+            }
+            changes.push(brain.Shift { from_secs: hi, offset: next })
+            offset = next
+        }
+        at += week
+    }
+    brain.Zone { changes }
+}
+
+priv fn offset_of(secs: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: secs * 1_000_000_000 })?
+}

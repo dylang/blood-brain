@@ -1,0 +1,572 @@
+/// The app without a window: messages in, a real vault behind it, and the screens drawn off screen.
+namespace blood_brain
+
+/// Monday, December 28, 2026, 3:08 PM in New York, during the invented Design critique.
+const LATE: i64 = 1798488480000
+
+/// The invented vault, opened and past the morning review.
+fn fresh() -> (App, Vault) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    let v = Vault.open("/v", "mac", zone())?
+    v.roll(LATE)?
+    v.save(sample_changes(v.state, LATE, zone()), LATE)?
+    v.fresh = []
+    let a = App.new(zone(), LATE)
+    a.act(.Told(.Ready { state: v.state.clone(), reviewed: v.state.rolled_to.clone(), links: Links {}, blocked: [] }))
+    (a, v)
+}
+
+/// Does what the saver does, without the thread.
+fn save(mut a: App, mut v: Vault) needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    for j in move std.mem.take(mut a.jobs) {
+        if j is .Save { ticket, changes, now } {
+            v.save(changes, now)?
+            a.act(.Told(.News { ticket, entries: v.fresh.clone() }))
+            v.fresh = []
+        }
+    }
+    a.luck = (a.luck.0 + 1, a.luck.1 + 1)
+}
+
+fn hear(mut a: App, text: str, keys: u64, rest: str) {
+    a.act(.Heard { win: .Main, at: MAIN_BOX, all: [Heard { id: MAIN_BOX, text: text.clone(), rest: rest.clone(), caret: text.len(), keys, height: 20.0, focused: true }] })
+}
+
+fn named(a: App, text: str) -> Option<brain.Item> { has_item(a, text) }
+
+test "typing after Enter is the next line, and typing after Tab follows the accepted name" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        hear(mut a, "The build is green", ENTER, "next")
+        assert a.draft == "next" && a.caret == 4
+        save(mut a, mut v)?
+        assert named(a, "The build is green") is .Some(_)
+        hear(mut a, "Ask @tom", TAB, "for the logs")
+        assert a.draft == "Ask @tomas-vega for the logs"
+    }
+}
+
+test "a key that leaves the field is not undone by the report that carried it" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        hear(mut a, "", DOWN, "")
+        assert a.main_box == 0 && a.pick is .Some(_)
+        // A click back into the field, with no key, does count.
+        hear(mut a, "", 0, "")
+        assert a.main_box == MAIN_BOX && a.pick is .None
+    }
+}
+
+test "names come before notes that only mention the letters" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        hear(mut a, "Ask @to", 0, "")
+        assert a.offers.len() > 1 && a.offers[0].name == "Tomas Vega"
+    }
+}
+
+test "a line that could not be saved comes back in front of what was typed since" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        hear(mut a, "Do not lose me", ENTER, "")
+        assert a.draft.is_empty()
+        hear(mut a, "and this", 0, "")
+        a.act(.Told(.Failed { ticket: a.ticket, why: "The disk is full." }))
+        assert a.draft == "Do not lose me\nand this" && a.notices.len() == 1
+        // News about the vault does not hide it.
+        a.act(.Told(.Notices { lines: [] }))
+        assert a.notices.len() == 1
+    }
+}
+
+test "deleting archives, and undo brings it back" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let id = a.owed[0].id.clone()
+        a.act(.Select(Pick { side: .Owe, id: id.clone() }))
+        a.act(.Menu { pick: Pick { side: .Owe, id: id.clone() }, x: 1.0, y: 1.0 })
+        a.act(.Do(.Delete))
+        save(mut a, mut v)?
+        assert a.item(id) is .Some(x) && x.status == brain.Status.Archived
+        assert !a.owed.any(|x| x.id == id)
+        a.act(.Undo)
+        save(mut a, mut v)?
+        assert a.owed.any(|x| x.id == id)
+    }
+}
+
+test "the morning review keeps, takes off, and does not come back that day" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        a.reviewed = ""
+        a.refresh()
+        let n = a.review.len()
+        assert n >= 2
+        let (one, two) = (a.review[0].id.clone(), a.review[1].id.clone())
+        a.act(.Keep(one.clone()))
+        assert a.review.len() == n - 1
+        a.act(.NotToday(two.clone()))
+        save(mut a, mut v)?
+        assert a.item(one) is .Some(x) && x.today_date is .Some(_)
+        assert a.item(two) is .Some(y) && y.today_date is .None && y.status == brain.Status.Open
+        a.act(.KeepAll)
+        assert a.review.is_empty()
+        a.refresh()
+        assert a.review.is_empty()
+    }
+}
+
+test "dropping an item on an hour sets its time and pins it" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let (loose, _, _) = a.today_parts()
+        let id = loose[0].id.clone()
+        a.act(.Drop { id: id.clone(), hour: 17 })
+        save(mut a, mut v)?
+        assert a.item(id) is .Some(x) && x.due_has_time && x.today_date is .Some(_) && a.clock(x.due_at ?? 0) == "5:00 PM"
+    }
+}
+
+fn shown(mut w: ui.Scene<Msg>, a: App, win: Win) { w.invalidate(); let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, { a, mut v => draw(win, a, mut v) }) }
+fn tap(mut w: ui.Scene<Msg>, mut a: App, win: Win, key: ui.KeyIn) { w.input_with(mut a, .Key { key, mods: ui.Mods {} }, { a, mut v => draw(win, a, mut v) }, { mut a, move m, move c => a.act(move m); c }) }
+
+test "keys reach an open menu and the key list, which cover everything else" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        let w = ui.Scene.open<Msg>(2048, 1180.0, 780.0)
+        a.act(.Menu { pick: Pick { side: .Owe, id: a.owed[0].id.clone() }, x: 400.0, y: 300.0 })
+        shown(mut w, a, .Main)
+        tap(mut w, mut a, .Main, .Down)
+        assert a.menu is .Some(m) && m.at == 1
+        shown(mut w, a, .Main)
+        tap(mut w, mut a, .Main, .Enter)
+        assert a.menu is .None && a.edit is .Some(_)
+        a.act(.Cancel)
+        a.act(.Keys)
+        shown(mut w, a, .Main)
+        tap(mut w, mut a, .Main, .Escape)
+        assert !a.keys
+    }
+}
+
+test "at the smallest size the field, the lists and Today are all inside the window" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        let w = ui.Scene.open<Msg>(2048, 960.0, 560.0)
+        for tab in [Tab.Stream, Tab.Ask, Tab.Meetings, Tab.Find, Tab.Work] {
+            a.act(.Go(tab))
+            shown(mut w, a, .Main)
+            let page = ui.Id.root().child("root").child("page")
+            for part in [page.child("capture_pad"), page.child("panes").child("left"), page.child("panes").child("right")] {
+                assert w.rect_of(part) is .Some(r) && r.x >= 0.0 && r.right() <= 960.5 && r.bottom() <= 560.5 && r.w > 200.0 && r.h > 40.0
+            }
+        }
+    }
+}
+
+test "the panel is as tall as its content, also while editing in it" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        hear(mut a, "Call the venue by 11pm", ENTER, "")
+        save(mut a, mut v)?
+        let foot = ui.Id.root().child("root").child("body").child("foot")
+        let small = ui.Scene.open<Msg>(1024, PANEL_W, 167.0)
+        shown(mut small, a, .Panel)
+        let big = ui.Scene.open<Msg>(1024, PANEL_W, 900.0)
+        shown(mut big, a, .Panel)
+        let (x, y) = (small.rect_of(foot), big.rect_of(foot))
+        assert x is .Some(p) && y is .Some(q) && std.f32.abs(p.bottom() - q.bottom()) < 0.5 && q.bottom() > 200.0
+        a.act(.Panel)
+        a.act(.Edit(Pick { side: .Panel, id: a.saved[0].id.clone() }))
+        shown(mut big, a, .Panel)
+        assert big.rect_of(foot) is .Some(r) && y is .Some(q) && r.bottom() > q.bottom() + 60.0
+    }
+}
+
+test "a person is found by a note as it is now, not as it was" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        hear(mut a, "@ines-halloran owns the zeppelin launch", ENTER, "")
+        save(mut a, mut v)?
+        hear(mut a, "@zeppelin", 0, "")
+        // The word as typed comes first, because the note only mentions it.
+        assert a.offers.len() == 2 && a.offers[0].fresh && a.offers[1].name == "Ines Halloran"
+        let x = named(a, "Ines Halloran owns the zeppelin launch") ?? return fail_here()
+        a.act(.Edit(Pick { side: .Know, id: x.id.clone() }))
+        a.act(.Heard { win: .Main, at: TEXT_BOX, all: [Heard { id: TEXT_BOX, text: "Owns the airship launch", caret: 0, keys: ENTER, focused: true }] })
+        save(mut a, mut v)?
+        hear(mut a, "@airship", 0, "")
+        assert a.offers.len() == 2
+        hear(mut a, "@zeppelin", 0, "")
+        assert a.offers.len() == 1 && a.offers[0].fresh
+    }
+}
+
+fn fail_here() { assert false }
+
+/// The window scrolls to these places, so each must name something that is really drawn.
+fn drawn(mut w: ui.Scene<Msg>, a: App, win: Win) -> bool {
+    shown(mut w, a, win)
+    for (_, row) in row_paths(a) { if w.rect_of(row) is .Some(_) { return true } }
+    false
+}
+
+test "every row the keyboard can reach is where the window looks for it" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        let w = ui.Scene.open<Msg>(2048, 1180.0, 2400.0)
+        for (tab, sides) in [(Tab.Stream, [Side.Know, Side.Owe, Side.Today]), (Tab.Find, [Side.Page, Side.Today, Side.Page]), (Tab.Work, [Side.Work, Side.Today, Side.Work])] {
+            a.act(.Go(tab))
+            let (one, two) = areas(tab)
+            shown(mut w, a, .Main)
+            assert w.rect_of(one) is .Some(_) && w.rect_of(two) is .Some(_)
+            for side in sides {
+                assert a.rows(side).len() > if side == Side.Work { 0 } else { 2 }
+                for i in 0..a.rows(side).len() { assert a.pick_row(side, i) && drawn(mut w, a, .Main) }
+            }
+        }
+        a.act(.Go(.Find))
+        a.focus(.Main, FILTER_BOX)
+        for _ in 0..a.hits.len() { assert drawn(mut w, a, .Main); a.next_person(true) }
+        let p = ui.Scene.open<Msg>(1024, PANEL_W, 900.0)
+        for i in 0..a.rows(.Panel).len() { assert a.pick_row(.Panel, i) && drawn(mut p, a, .Panel) }
+    }
+}
+
+fn seek(mut a: App, text: str, keys: u64) {
+    a.act(.Heard { win: .Main, at: FILTER_BOX, all: [Heard { id: FILTER_BOX, text: text.clone(), caret: text.len(), keys, height: 18.0, focused: true }] })
+}
+
+test "Enter adds the suggestion and saves nothing, and the next Enter saves" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        hear(mut a, "Plan the pilot #self", 0, "")
+        assert a.offers.len() == 1 && a.offers[0].slug == "self-serve-runners"
+        hear(mut a, "Plan the pilot #self", ENTER, "")
+        assert a.draft == "Plan the pilot #self-serve-runners " && a.jobs.is_empty() && a.offers.is_empty()
+        hear(mut a, a.draft.clone(), ENTER, "")
+        assert a.draft.is_empty()
+        save(mut a, mut v)?
+        assert a.owed.any(|x| x.raw_text.starts_with("Plan the pilot")) || a.facts.any(|x| x.raw_text.starts_with("Plan the pilot"))
+        // A question is treated the same. After Esc, Enter saves what was typed.
+        hear(mut a, "What about @tom", ENTER, "")
+        assert a.draft == "What about @tomas-vega "
+        hear(mut a, "Buy #self", ESC, "")
+        hear(mut a, "Buy #self", ENTER, "")
+        assert a.draft.is_empty()
+    }
+}
+
+test "Down on a single suggestion glows for a moment and keeps it chosen" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        hear(mut a, "Plan #self", DOWN, "")
+        assert a.offer == 0 && a.offers.len() == 1 && a.glow_ns is .Some(_) && a.main_box == MAIN_BOX
+        a.act(.GlowOver)
+        assert a.glow_ns is .None && a.offers.len() == 1
+        // With several the highlight itself moves.
+        hear(mut a, "Ask @to", DOWN, "")
+        assert a.offers.len() > 1 && a.offer == 1 && a.glow_ns is .None
+    }
+}
+
+test "Find lists typed tags, and finds notes, actions, done items and meetings" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        hear(mut a, "The lake house fits twelve #offsite ", ENTER, "")
+        save(mut a, mut v)?
+        a.act(.Go(.Find))
+        assert a.hits.any(|h| a.only_tag(h.entity) && h.entity.slug == "offsite") && a.hit_notes.is_empty()
+        // Clicking a tag opens it, also from another tab.
+        a.act(.Go(.Stream))
+        a.act(.Person("project/offsite"))
+        assert a.tab == Tab.Find && a.about.len() == 1 && index_in(a.finds(), a.person) is .Some(_)
+
+        seek(mut a, "lake", 0)
+        assert a.hit_notes.len() == 1 && a.hit_notes_all == 1
+        seek(mut a, "zebra", 0)
+        assert a.finds().is_empty() && a.person.is_empty()
+        seek(mut a, "critique room", 0)
+        assert a.hit_notes.is_empty() && a.hit_done.len() == 1 && a.hit_done_all == 1 && index_in(a.finds(), "note/${a.hit_done[0].id}") is .Some(_)
+        seek(mut a, "design critique", 0)
+        assert a.hit_meetings.len() == 1
+        let meeting = "meeting/${a.hit_meetings[0].id}"
+        a.act(.Person(meeting.clone()))
+        assert a.person == meeting && a.filter == "design critique"
+
+        // A note opens on its own page, and Enter reaches it.
+        seek(mut a, "twelve", 0)
+        let note = "note/${a.hit_notes[0].id}"
+        a.act(.Person(note.clone()))
+        assert a.about.len() == 1 && a.rows(.Page).len() == 1
+        // A click on someone the words do not find empties the field. Back brings them back.
+        a.act(.Person("person/maya-lindqvist"))
+        assert a.filter.is_empty() && a.hits.len() > 7
+        a.act(.Back)
+        assert a.filter == "twelve" && a.person == note
+        // A deleted note is no longer found.
+        a.act(.Menu { pick: Pick { side: .Page, id: note[5..note.len()].clone() }, x: 1.0, y: 1.0 })
+        a.act(.Do(.Delete))
+        save(mut a, mut v)?
+        assert a.hit_notes.is_empty() && a.person != note
+    }
+}
+
+test "every result of a search is drawn where the window looks for it" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        let w = ui.Scene.open<Msg>(2048, 1180.0, 2400.0)
+        a.act(.Go(.Find))
+        seek(mut a, "nexus", 0)
+        let kinds = a.finds()
+        assert kinds.any(|k| k.starts_with("person/")) && kinds.any(|k| k.starts_with("project/")) && kinds.any(|k| k.starts_with("note/")) && kinds.any(|k| k.starts_with("meeting/"))
+        for k in kinds { assert a.person == k && drawn(mut w, a, .Main); a.next_person(true) }
+    }
+}
+
+test "the list shows a team and not a title" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        assert team_of(a.entity("person/maya-lindqvist")) == "IT" && team_of(a.entity("project/nexus")).is_empty()
+    }
+}
+
+test "opened early in the morning, a new note still comes before the sample ones" {
+    provide { std.sys.MemFs } {
+        let early = LATE - 8 * 3_600_000
+        for c in sample_changes(brain.State.new(), early, zone()) { if c is .ItemUpsert(x) { assert x.created_at < early && zone().day(x.created_at) == x.created_day } }
+    }
+}
+
+test "a long result stays on one line" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        hear(mut a, "The quarterly zeppelin review moved to the big room on the third floor next to the kitchen #nexus #self-serve-runners #q1-plan ", ENTER, "")
+        save(mut a, mut v)?
+        a.act(.Go(.Find))
+        seek(mut a, "zeppelin", 0)
+        let w = ui.Scene.open<Msg>(2048, 1180.0, 2400.0)
+        shown(mut w, a, .Main)
+        let (names, _) = areas(.Find)
+        assert w.rect_of(names.child("note/${a.hit_notes[0].id}")) is .Some(r) && r.h < 70.0 && r.h > 30.0
+    }
+}
+
+test "Enter on a tag nobody has used adds it, and the next Enter saves it as typed" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        // New, already typed in full, and the start of a longer name: one Enter chooses, the next one saves.
+        for (typed, slug) in [("Move fans #basement", "basement"), ("Move fans #self-serve-runners", "self-serve-runners"), ("Move fans @tomas-vega", "tomas-vega")] {
+            hear(mut a, typed, 0, "")
+            assert a.offers.len() == 1 && a.offers[0].slug == slug
+            hear(mut a, typed, ENTER, "")
+            assert a.draft == "$typed " && a.jobs.is_empty() && a.offers.is_empty()
+            hear(mut a, a.draft.clone(), ENTER, "")
+            assert a.draft.is_empty() && a.jobs.len() == 1
+            save(mut a, mut v)?
+            assert a.state.items.values_view().any(|x| x.raw_text.starts_with(typed) && x.tags.len() == 1 && x.tags[0].slug == slug)
+        }
+        // It is known from now on.
+        hear(mut a, "And #base", 0, "")
+        assert a.offers.len() == 1 && !a.offers[0].fresh && a.offers[0].slug == "basement"
+        // After Esc the word is kept as it is, although a longer name starts the same.
+        hear(mut a, "Paint #self", ESC, "")
+        hear(mut a, "Paint #self", ENTER, "")
+        save(mut a, mut v)?
+        assert a.state.items.values_view().any(|x| x.raw_text == "Paint #self" && x.tags[0].slug == "self")
+        // A question about a tag is not a new tag.
+        hear(mut a, "What is new in #nexus?", 0, "")
+        assert a.offers.is_empty()
+    }
+}
+
+fn lose(mut a: App, text: str) {
+    a.act(.Heard { win: .Main, at: TEXT_BOX, all: [Heard { id: TEXT_BOX, text: text.clone(), caret: text.len(), height: 18.0, focused: true }] })
+    // What the box reports when a button is pressed: it no longer has the keyboard.
+    a.act(.Heard { win: .Main, at: 0, all: [] })
+}
+
+test "Cancel adds nobody and changes nothing, and neither does clicking away from a new name" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        a.act(.Go(.Find))
+        let n = a.state.entities.len()
+        for how in [Msg.Cancel, .Blank, .Go(.Stream), .Person("project/nexus")] {
+            a.act(.Go(.Find))
+            a.act(.Edit(Pick { side: .Page, id: "f:person" }))
+            lose(mut a, "Zed Nobody")
+            assert a.edit is .Some(_) && a.jobs.is_empty() && a.main_box == TEXT_BOX && editing(a, .Page, "f:person")
+            a.act(how.clone())
+            assert a.edit is .None && a.jobs.is_empty()
+        }
+        a.act(.Go(.Find))
+        a.act(.Edit(Pick { side: .Page, id: "f:person" }))
+        lose(mut a, "Zed Somebody")
+        a.act(.Save)
+        save(mut a, mut v)?
+        assert a.state.entities.len() == n + 1
+
+        a.act(.Go(.Stream))
+        let x = a.facts[0].clone()
+        a.act(.Edit(Pick { side: .Know, id: x.id.clone() }))
+        lose(mut a, "Something else")
+        a.act(.Cancel)
+        assert a.edit is .None && a.jobs.is_empty()
+        // Clicking away from a note still saves it.
+        a.act(.Edit(Pick { side: .Know, id: x.id.clone() }))
+        lose(mut a, "Something else")
+        a.act(.Blank)
+        save(mut a, mut v)?
+        assert a.item(x.id) is .Some(y) && y.clean_text == "Something else"
+    }
+}
+
+test "a fact becomes an action and back, and undo restores all of it" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let fact = a.facts[0].id.clone()
+        a.act(.Select(Pick { side: .Know, id: fact.clone() }))
+        a.act(.Press { win: .Main, key: .Ch('s') })
+        save(mut a, mut v)?
+        assert a.owed.any(|x| x.id == fact) && !a.facts.any(|x| x.id == fact)
+        hear(mut a, "Call the venue by 11pm", ENTER, "")
+        save(mut a, mut v)?
+        let was = named(a, "Call the venue by 11pm") ?? return fail_here()
+        a.act(.Check(was.id.clone()))
+        save(mut a, mut v)?
+        a.act(.Switch(was.id.clone()))
+        save(mut a, mut v)?
+        assert a.item(was.id) is .Some(x) && x.kind == brain.Kind.Fact && x.due_at is .None && x.today_date is .None && x.status == brain.Status.Open
+        a.act(.Undo)
+        save(mut a, mut v)?
+        assert a.item(was.id) is .Some(x) && x.kind == brain.Kind.Action && x.due_at == was.due_at && x.today_date == was.today_date && x.status == brain.Status.Done
+    }
+}
+
+fn point(mut w: ui.Scene<Msg>, mut a: App, e: ui.Input) { w.input_with(mut a, e, { a, mut v => draw(.Main, a, mut v) }, { mut a, move m, move c => a.act(move m); c }) }
+
+test "dragging a row to the other list switches it, and a click still edits" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let w = ui.Scene.open<Msg>(2048, 1180.0, 780.0)
+        shown(mut w, a, .Main)
+        let lists = ui.Id.root().child("root").child("page").child("panes").child("left").child("lists")
+        let know = w.rect_of(lists.child("What I know")) ?? return fail_here()
+        let owe = w.rect_of(lists.child("What I owe")) ?? return fail_here()
+        a.lists_at = (know, owe)
+        shown(mut w, a, .Main)
+        let id = a.facts[0].id.clone()
+        let row = w.rect_of(lists.child("What I know").child("know").child(id)) ?? return fail_here()
+        // From the text, then from the empty part of the row beside it.
+        for (x, y) in [(row.x + 60.0, row.y + 16.0), (row.x + 5.0, row.bottom() - 4.0)] {
+            point(mut w, mut a, .Down { x, y })
+            point(mut w, mut a, .Move { x: x + 40.0, y: y + 4.0 })
+            shown(mut w, a, .Main)
+            assert a.carry is .Some(c) && c.id == id && c.over is .None
+            point(mut w, mut a, .Move { x: owe.x + 50.0, y: y + 30.0 })
+            shown(mut w, a, .Main)
+            assert a.carry is .Some(c) && c.over == .Some(Side.Owe)
+            point(mut w, mut a, .Up { x: owe.x + 50.0, y: y + 30.0 })
+            assert a.carry is .None && a.jobs.len() == 1
+            save(mut a, mut v)?
+            assert a.owed.any(|x| x.id == id)
+            a.act(.Undo)
+            save(mut a, mut v)?
+            shown(mut w, a, .Main)
+            assert a.facts.any(|x| x.id == id)
+        }
+        // Dropped where it came from, nothing changes.
+        point(mut w, mut a, .Down { x: row.x + 60.0, y: row.y + 16.0 })
+        point(mut w, mut a, .Move { x: row.x + 90.0, y: row.y + 90.0 })
+        point(mut w, mut a, .Up { x: row.x + 90.0, y: row.y + 90.0 })
+        assert a.jobs.is_empty() && a.carry is .None && a.edit is .None
+        point(mut w, mut a, .Down { x: row.x + 60.0, y: row.y + 16.0 })
+        point(mut w, mut a, .Up { x: row.x + 60.0, y: row.y + 16.0 })
+        assert a.edit is .Some(_)
+        a.act(.Cancel)
+        // The check box in a row that can be dragged is still a check box.
+        shown(mut w, a, .Main)
+        let first = a.owed[0].id.clone()
+        let box = w.rect_of(lists.child("What I owe").child("owe").child(first).child("box")) ?? return fail_here()
+        point(mut w, mut a, .Down { x: box.x + 10.0, y: box.y + 10.0 })
+        point(mut w, mut a, .Up { x: box.x + 10.0, y: box.y + 10.0 })
+        assert a.edit is .None && a.jobs.len() == 1
+    }
+}
+
+test "what is done today stays in its list, and is in Work Complete by date" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let id = a.owed[1].id.clone()
+        let n = a.owed.len()
+        a.act(.Check(id.clone()))
+        save(mut a, mut v)?
+        assert a.owed.len() == n && a.owed[1].id == id && a.owed[1].status == brain.Status.Done
+        a.act(.Go(.Work))
+        assert a.rows(.Work)[0] == id
+        // The next day it has left the list, but not Work Complete.
+        a.now += 86_400_000
+        a.refresh()
+        assert !a.owed.any(|x| x.id == id) && a.work.any(|x| x.id == id)
+        a.act(.Check(id.clone()))
+        save(mut a, mut v)?
+        assert !a.work.any(|x| x.id == id) && a.owed.any(|x| x.id == id)
+    }
+}
+
+fn reply(mut a: App, text: str) { a.act(.Heard { win: .Main, at: TEXT_BOX, all: [Heard { id: TEXT_BOX, text: text.clone(), caret: text.len(), keys: ENTER, height: 18.0, focused: true }] }) }
+
+test "a reminder is chosen from the menu, shows once when it is time, and can wait 10 minutes" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        a.now = LATE - 5 * 3_600_000
+        let id = a.facts[0].id.clone()
+        let p = Pick { side: .Know, id: id.clone() }
+        a.act(.Select(p.clone()))
+        a.act(.Press { win: .Main, key: .Ch('r') })
+        assert a.menu is .Some(m) && m.soon.len() == 2 && m.choices.len() == 6 && m.soon[0].start_at > a.now
+        let soon = if a.menu is .Some(m) { m.soon[0].start_at } else { 0 }
+        a.act(.Do(.Soon(0)))
+        save(mut a, mut v)?
+        assert a.item(id) is .Some(x) && x.remind_at == .Some(soon) && a.next_ring == .Some(soon)
+        a.act(.RingTime)
+        assert a.rings.is_empty()
+        a.now = soon
+        a.act(.RingTime)
+        a.act(.RingTime)
+        assert a.ringing().len() == 1 && a.effects.len() == 1 && a.jobs.len() == 1
+        save(mut a, mut v)?
+        assert a.item(id) is .Some(x) && x.remind_at is .None
+        a.act(.RingLater(id.clone()))
+        save(mut a, mut v)?
+        assert a.ringing().is_empty() && a.next_ring == .Some(soon + 600_000)
+
+        // Custom takes a time in words. One that has passed is refused, and the field stays.
+        a.now = LATE
+        a.act(.RemindMenu(p.clone()))
+        a.act(.Do(.Custom))
+        reply(mut a, "whenever")
+        assert a.edit is .Some(e) && !e.problem.is_empty() && editing(a, .Know, id)
+        reply(mut a, "tomorrow")
+        save(mut a, mut v)?
+        assert a.edit is .None && a.item(id) is .Some(x) && x.remind_at == .Some(brain.tomorrow_morning(LATE, zone())) && a.clock(x.remind_at ?? 0) == "9:00 AM"
+
+        // One from while the app was closed shows at the next start.
+        let b = App.new(zone(), LATE + 2 * 86_400_000)
+        b.act(.Told(.Ready { state: v.state.clone(), reviewed: "", links: Links {}, blocked: [] }))
+        assert b.ringing().len() == 1
+    }
+}
+
+test "the shortcut puts the keyboard in the panel's field, also when macOS took it away" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        a.act(.Panel)
+        let turn = a.turn
+        // Blood gives a new window's keyboard to its own view, so the box reports that it lost it.
+        a.act(.Heard { win: .Panel, at: 0, all: [] })
+        a.act(.Window { win: .Panel, focused: true })
+        assert a.panel_box == PANEL_BOX && a.turn > turn
+        a.act(.Panel)
+        assert !a.panel
+    }
+}

@@ -1,0 +1,233 @@
+/// `plan_sync` against an invented list, with the app stopping at any point.
+namespace brain
+
+/// A Reminders list in memory, and the log here.
+struct Pair { s: State, list: Vec<Remote>, log: Vec<Entry>, made: u64, now: i64, blocked: Vec<str> }
+
+fn pair() -> Pair { Pair { s: State.new(), list: [], log: [], made: 0, now: NOW, blocked: [] } }
+
+fn Pair.save(mut p: Pair, changes: Vec<Change>) {
+    for c in changes {
+        p.now += 1
+        let e = Entry { hlc: next_clock(p.s.last, p.now, "mac"), change: c.clone() }
+        let _ = p.s.apply(e)
+        p.log.push(e)
+    }
+}
+
+/// What link/apple.blood does with a push.
+fn Pair.send(mut p: Pair, x: Push) -> bool {
+    let at: Option<u64> = .None
+    for i in 0..p.list.len() { if p.list[i].id == x.id || (!x.key.is_empty() && p.list[i].key == x.key) { at = .Some(i) } }
+    match x.want {
+        .Remove => { if at is .Some(i) { if Option.Some(p.list[i].fields.clone()) != x.seen { return false }; let _ = p.list.try_remove(i) } },
+        .Put(f) => {
+            let f = f.clone()
+            f.title = one_title(f.title)
+            if at is .Some(i) {
+                if x.seen is .Some(was) && p.list[i].fields != was { return false }
+                p.list[i].fields = f
+                p.list[i].id = x.id.clone()
+            } else {
+                if x.seen is .Some(_) { return false }
+                p.made += 1
+                p.list.push(Remote { key: "k${p.made}", id: x.id.clone(), fields: f })
+            }
+        },
+    }
+    true
+}
+
+/// `stop` is where the app stops: 0 before saving, 1 after saving, 2 after the first push, 3 before the answer is saved, 9 never.
+fn Pair.sync(mut p: Pair, stop: u64) -> SyncPlan {
+    p.now += 1
+    let plan = p.s.plan_sync(p.list, p.now, Zone.fixed(0), p.blocked, false)
+    if stop == 0 { return plan }
+    p.save(plan.changes)
+    if stop == 1 { return plan }
+    for x in plan.pushes {
+        let ok = p.send(x)
+        if stop == 2 { return plan }
+        if ok && stop != 3 { p.save([landed(x, p.now)]) }
+    }
+    plan
+}
+
+fn day0() -> str { Zone.fixed(0).day(NOW) }
+
+fn todo(id: str, text: str) -> Item { let x = item(id, text); x.created_day = day0(); x.today_date = .Some(day0()); x }
+
+fn on_phone(p: Pair, id: str) -> Option<Remote> { for r in p.list { if r.id == id { return .Some(r.clone()) } }; .None }
+
+test "Today goes to an empty list once, and a second sync does nothing" {
+    let p = pair()
+    let done = todo("c", "Done before")
+    done.status = .Done
+    let fact = todo("d", "A fact")
+    fact.kind = .Fact
+    p.save([.ItemUpsert(todo("a", "Send the plan\nto Bo")), .ItemUpsert(todo("b", "Book a room")), .ItemUpsert(done), .ItemUpsert(fact), .ItemUpsert(item("e", "Not on Today"))])
+    let _ = p.sync(9)
+    assert p.list.len() == 2 && on_phone(p, "a") is .Some(r) && r.fields.title == "Send the plan to Bo"
+    let again = p.sync(9)
+    assert again.changes.is_empty() && again.pushes.is_empty()
+    // The second line is not lost by going there and back.
+    assert p.s.items.lookup("a") is .Some(x) && x.clean_text == "Send the plan\nto Bo"
+}
+
+test "a stop at any point makes no second reminder and loses nothing" {
+    for stop in 0u64..4 {
+        let p = pair()
+        p.save([.ItemUpsert(todo("a", "One")), .ItemUpsert(todo("b", "Two"))])
+        let _ = p.sync(stop)
+        let _ = p.sync(stop)
+        let _ = p.sync(9)
+        assert p.list.len() == 2
+        assert p.sync(9).pushes.is_empty()
+    }
+}
+
+test "checked here and moved on the phone keeps both" {
+    let p = pair()
+    p.save([.ItemUpsert(todo("a", "One"))])
+    let _ = p.sync(9)
+    p.save([.ItemDone(SetDone { id: "a", done: true, at: NOW })])
+    let due = When { at: NOW - NOW % 60_000 + 3_600_000, has_time: true }
+    p.list[0].fields.due = .Some(due)
+    let _ = p.sync(9)
+    assert p.s.items.lookup("a") is .Some(x) && x.status == Status.Done && x.due_at == .Some(due.at)
+    assert p.list[0].fields.done && p.list[0].fields.due == .Some(due)
+}
+
+test "deleted on the phone leaves Today, and the item stays. A finished one stays where it is" {
+    let p = pair()
+    p.save([.ItemUpsert(todo("a", "One")), .ItemUpsert(todo("b", "Two"))])
+    let _ = p.sync(9)
+    p.save([.ItemDone(SetDone { id: "b", done: true, at: NOW })])
+    let _ = p.sync(9)
+    p.list = []
+    let _ = p.sync(9)
+    assert p.s.items.lookup("a") is .Some(a) && a.today_date is .None && a.status == Status.Open
+    assert p.s.items.lookup("b") is .Some(b) && b.today_date is .Some(_) && b.status == Status.Done
+    assert p.list.is_empty() && p.s.bases.len() == 0
+    // Pinned again, it goes back.
+    p.save([.ItemToday(SetToday { id: "a", day: .Some(day0()) })])
+    let _ = p.sync(9)
+    assert p.list.len() == 1
+}
+
+test "taken off Today here leaves the phone, but not if it was changed there meanwhile" {
+    let p = pair()
+    p.save([.ItemUpsert(todo("a", "One")), .ItemUpsert(todo("b", "Two"))])
+    let _ = p.sync(9)
+    p.save([.ItemToday(SetToday { id: "a" }), .ItemToday(SetToday { id: "b" })])
+    for i in 0..2 { if p.list[i].id == "b" { p.list[i].fields.done = true } }
+    let _ = p.sync(9)
+    assert on_phone(p, "a") is .None && on_phone(p, "b") is .Some(_)
+    assert p.s.items.lookup("b") is .Some(b) && b.status == Status.Done
+    assert p.sync(9).changes.is_empty()
+}
+
+test "added on the phone comes in once, with its people, even after a stop" {
+    for stop in 0u64..4 {
+        let p = pair()
+        p.list = [Remote { key: "K1", fields: Fields { title: "Ask @bo for the plan", done: false } }, Remote { key: "K2", fields: Fields { title: "Old", done: true } }]
+        let _ = p.sync(stop)
+        let _ = p.sync(9)
+        let _ = p.sync(9)
+        assert p.s.items.len() == 1 && p.list.len() == 2
+        assert p.s.items.lookup("r-K1") is .Some(x) && x.source == Source.Reminders && x.tags.len() == 1 && x.today_date is .Some(_) && x.kind == Kind.Action
+        assert on_phone(p, "r-K1") is .Some(_)
+        assert p.sync(9).changes.is_empty()
+    }
+}
+
+test "both changed the words: the newer ones win and the others are kept in the log" {
+    for phone_newer in [true, false] {
+        let p = pair()
+        p.save([.ItemUpsert(todo("a", "One"))])
+        let _ = p.sync(9)
+        let x = p.s.items.lookup("a") ?? todo("a", "")
+        x.clean_text = "From here"
+        p.save([.ItemUpsert(x)])
+        p.list[0].fields.title = "From the phone"
+        p.list[0].changed_at = if phone_newer { p.now + 5 } else { p.now - 50 }
+        let _ = p.sync(9)
+        let (won, lost) = if phone_newer { ("From the phone", "From here") } else { ("From here", "From the phone") }
+        assert p.s.items.lookup("a") is .Some(y) && y.clean_text == won
+        assert p.list[0].fields.title == won
+        let kept = false
+        for e in p.log { if e.change is .TitleLost(l) { kept = l.text == lost } }
+        assert kept
+    }
+}
+
+test "private content does not cross, in either direction" {
+    let p = pair()
+    p.save([.ItemUpsert(todo("a", "Call 212-555-0142")), .ItemUpsert(todo("b", "Fine"))])
+    p.list = [Remote { key: "K1", fields: Fields { title: "Fabrikam renewal", done: false } }]
+    p.blocked = ["Fabrikam"]
+    let plan = p.sync(9)
+    assert plan.held == 2 && p.list.len() == 2 && p.s.items.len() == 2 && on_phone(p, "a") is .None
+    for i in 0..2 { if p.list[i].id == "b" { p.list[i].fields.title = "Fine, says Fabrikam" } }
+    let _ = p.sync(9)
+    assert p.s.items.lookup("b") is .Some(b) && b.clean_text == "Fine"
+}
+
+test "another list starts over: nothing leaves Today" {
+    let p = pair()
+    p.save([.ItemUpsert(todo("a", "One")), .ItemUpsert(todo("b", "Two"))])
+    let _ = p.sync(9)
+    let plan = p.s.plan_sync([], p.now, Zone.fixed(0), [], true)
+    assert plan.pushes.len() == 2
+    for c in plan.changes { assert !(c is .ItemToday(_)) }
+}
+
+test "what changed here after the plan was made is not undone by it" {
+    let p = pair()
+    p.save([.ItemUpsert(todo("a", "One"))])
+    let _ = p.sync(9)
+    p.list[0].fields.title = "One, from the phone"
+    let plan = p.s.plan_sync(p.list, p.now, Zone.fixed(0), [], false)
+    p.save([.ItemDone(SetDone { id: "a", done: true, at: NOW })])
+    p.save(plan.changes)
+    assert p.s.items.lookup("a") is .Some(x) && x.status == Status.Done && x.clean_text == "One, from the phone"
+    let _ = p.sync(9)
+    assert p.list[0].fields.done
+}
+
+test "after any mix of changes and stops, both sides end the same" {
+    let luck: u64 = 7
+    for round in 0u64..300 {
+        let p = pair()
+        p.save([.ItemUpsert(todo("a", "A")), .ItemUpsert(todo("b", "B"))])
+        for step in 0u64..12 {
+            luck = luck.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let n = (luck >> 33) % 9
+            let id = if (luck >> 50) % 2 == 0 { "a" } else { "b" }
+            let at = NOW - NOW % 60_000 + (step * 60_000).to_i64()
+            let x = p.s.items.lookup(id) ?? continue
+            let r: Option<u64> = .None
+            for i in 0..p.list.len() { if p.list[i].id == id { r = .Some(i) } }
+            if n == 0 { p.save([.ItemDone(SetDone { id: id.clone(), done: x.status == Status.Open, at })]) }
+            else if n == 1 { x.clean_text = "here $step"; p.save([.ItemUpsert(x)]) }
+            else if n == 2 { x.due_at = .Some(at); x.due_has_time = true; p.save([.ItemUpsert(x)]) }
+            else if n == 3 { p.save([.ItemToday(SetToday { id: id.clone(), day: if x.today_date is .None { .Some(day0()) } else { .None } })]) }
+            else if n == 4 { if r is .Some(i) { p.list[i].fields.done = !p.list[i].fields.done } }
+            else if n == 5 { if r is .Some(i) { p.list[i].fields.title = "there $step"; p.list[i].changed_at = p.now } }
+            else if n == 6 { if r is .Some(i) { let _ = p.list.try_remove(i) } }
+            else if n == 7 { p.list.push(Remote { key: "new$step", fields: Fields { title: "New $step", done: false } }) }
+            else { let _ = p.sync((luck >> 40) % 5) }
+        }
+        for _ in 0u64..3 { let _ = p.sync(9) }
+        let last = p.sync(9)
+        assert last.changes.is_empty() && last.pushes.is_empty()
+        let ids: Set<str> = Set.new()
+        for r in p.list { assert ids.insert(r.id.clone()) || r.id.is_empty() }
+        for y in p.s.on_today(day0()) {
+            if y.status != Status.Open { continue }
+            let .Some(r) = on_phone(p, y.id) else { dbg(round); assert false; return }
+            assert r.fields == y.fields()
+        }
+        assert State.replay(p.log.clone()) == p.s
+    }
+}

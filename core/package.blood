@@ -1,0 +1,9 @@
+/// Rules only. The empty `caps` list makes the compiler refuse any use of a disk, clock or network.
+Package {
+    name: "brain"
+    caps: []
+    test_caps: [.Clock, .Env, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

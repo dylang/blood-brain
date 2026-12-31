@@ -1,0 +1,171 @@
+/// The day plan. Hours stretch to fit what is due in them, so nothing due together overlaps or is hidden.
+namespace brain
+
+@derive(Copy)
+pub struct Card { pub minute: u64, pub height: f32 }
+
+pub struct Plan {
+    pub from_hour: u64
+    /// The height of each hour, first to last.
+    pub hours: Vec<f32>
+    /// Where each card starts, in the order given.
+    pub tops: Vec<f32>
+    pub height: f32
+}
+
+pub const CARD_GAP: f32 = 4.0
+
+/// `cards` must be in time order, one for each time. Their heights are measured by the caller.
+pub fn plan(from_hour: u64, to_hour: u64, base: f32, cards: Vec<Card>) -> Plan {
+    let hours: Vec<f32> = []
+    for h in from_hour..to_hour {
+        let need: f32 = 0.0
+        for c in cards { if hour_in(c.minute, from_hour, to_hour) == h { need += c.height + CARD_GAP } }
+        hours.push(if need + CARD_GAP > base && need > 0.0 { need + CARD_GAP } else { base })
+    }
+    let p = Plan { from_hour, hours, tops: [], height: 0.0 }
+    for h in p.hours { p.height += h }
+    let end: f32 = 0.0
+    for c in cards {
+        let at = p.y(c.minute)
+        let top = if at > end { at } else { end }
+        p.tops.push(top)
+        end = top + c.height + CARD_GAP
+    }
+    if end > p.height { p.height = end }
+    p
+}
+
+priv fn hour_in(minute: u64, from_hour: u64, to_hour: u64) -> u64 {
+    let h = minute / 60
+    if h < from_hour { from_hour } else if h >= to_hour { to_hour - 1 } else { h }
+}
+
+/// How far down the plan a minute of the day is.
+pub fn Plan.y(p: Plan, minute: u64) -> f32 {
+    if minute <= p.from_hour * 60 { return 0.0 }
+    let left = minute - p.from_hour * 60
+    let at: f32 = 0.0
+    for h in p.hours {
+        if left < 60 { return at + h * left.to_f32() / 60.0 }
+        at += h
+        left -= 60
+    }
+    at
+}
+
+/// The hour at a height, for dropping an item onto it.
+pub fn Plan.hour_at(p: Plan, y: f32) -> u64 {
+    let end: f32 = 0.0
+    for i in 0..p.hours.len() {
+        end += p.hours[i]
+        if y < end { return p.from_hour + i }
+    }
+    p.from_hour + p.hours.len() - 1
+}
+
+/// The hours to show: 9 AM to 7 PM, or wider if something falls outside. `minutes` holds every start and end.
+pub fn plan_hours(minutes: Vec<u64>) -> (u64, u64) {
+    let (from, to): (u64, u64) = (9, 19)
+    for m in minutes {
+        if m / 60 < from { from = m / 60 }
+        if (m + 59) / 60 > to { to = (m + 59) / 60 }
+    }
+    (from, if to > 24 { 24 } else { to })
+}
+
+/// `Alt Up` and `Alt Down`. Steps by 15 minutes and stays inside the day. With no time yet, the next full hour.
+pub fn nudge(at: Option<i64>, later: bool, now: i64, zone: Zone) -> i64 {
+    let step: i64 = 15 * 60_000
+    let .Some(was) = at else {
+        let t = zone.local(now)
+        let h = t.time.hour.to_u64() + 1
+        return zone.ms(at_time(t.date, if h > 23 { 23 } else { h }, 0))
+    }
+    let floor = was / step * step
+    let next = if later { floor + step } else if floor < was { floor } else { was - step }
+    if zone.day(next) == zone.day(was) { next } else { was }
+}
+
+/// Reads a time to remind: anything the due field takes. A day alone means 9 AM.
+pub fn read_reminder(text: str, now: i64, day: str, zone: Zone) -> Option<i64> {
+    let w = read_when(text, now, day, zone) ?? return .None
+    .Some(if w.has_time { w.at } else { zone.ms(at_time(zone.local(w.at).date, MORNING, 0)) })
+}
+
+const MORNING: u64 = 9
+
+/// 9 AM on the day after `now`.
+pub fn tomorrow_morning(now: i64, zone: Zone) -> i64 {
+    // Noon plus a day is always the next date, also when the clocks change.
+    let noon = zone.ms(at_time(zone.local(now).date, 12, 0))
+    zone.ms(at_time(zone.local(noon + 86_400_000).date, MORNING, 0))
+}
+
+/// Reads the due field of the editor: `3pm`, `tomorrow`, `Jan 4`, `Jan 4, 2027, 3:00 PM`. `day` is the day the app is on.
+pub fn read_when(text: str, now: i64, day: str, zone: Zone) -> Option<When> {
+    let lower = std.text.ascii_lower_str(trimmed(text))
+    let words: Vec<str> = []
+    for w in lower.replace(",", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let on: Option<std.time.Date> = .None
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let month = month_of(words[i])
+        let d = if i + 1 < words.len() { std.num.parse_u64(words[i + 1]) ?? 0 } else { 0 }
+        if on is .None && month > 0 && d > 0 && d <= 31 {
+            let today = std.time.parse_date(day) ?? return .None
+            let year = today.year.to_u64()
+            let said = if i + 2 < words.len() && words[i + 2].len() == 4 { std.num.parse_u64(words[i + 2]) ?? 0 } else { 0 }
+            if said > 0 { year = said; i += 1 }
+            let got = date_of(year, month, d) ?? return .None
+            // Without a year, a day already gone means the next one.
+            if said == 0 && std.time.format_date(got) < day { got = date_of(year + 1, month, d) ?? return .None }
+            on = .Some(got)
+            i += 2
+            continue
+        }
+        rest.push(words[i].clone())
+        i += 1
+    }
+    let left = std.text.join(rest, " ")
+    let .Some(date) = on else {
+        if parse_due(left, now, zone) is .Some(d) {
+            // In the editor a time on its own is today's, even if it has passed.
+            let bare = d.has_time && !names_day(left)
+            let t = zone.local(d.at)
+            let at = if bare { zone.ms(at_time(std.time.parse_date(day) ?? t.date, t.time.hour.to_u64(), t.time.minute.to_u64())) } else { d.at }
+            return .Some(When { at, has_time: d.has_time })
+        }
+        return .None
+    }
+    if rest.is_empty() { return .Some(When { at: zone.ms(at_time(date, EOD_HOUR, 0)), has_time: false }) }
+    if parse_due(left, now, zone) is .Some(d) && d.has_time {
+        let t = zone.local(d.at).time
+        return .Some(When { at: zone.ms(at_time(date, t.hour.to_u64(), t.minute.to_u64())), has_time: true })
+    }
+    .None
+}
+
+priv fn date_of(y: u64, m: u64, d: u64) -> Option<std.time.Date> {
+    let text = "$y-${two(m)}-${two(d)}"
+    try { .Some(std.time.parse_date(text)?) } catch { _ => .None }
+}
+
+const MONTHS: str = "jan feb mar apr may jun jul aug sep oct nov dec"
+
+/// 1 to 12, or 0 if it is not a month.
+priv fn month_of(word: str) -> u64 {
+    if word.len() < 3 || word.len() > 9 { return 0 }
+    let i: u64 = 0
+    for m in MONTHS.split(" ") { i += 1; if word.starts_with(m) && !names_day(word) { return i } }
+    0
+}
+
+/// `in 2h` names a moment, so it counts too.
+priv fn names_day(text: str) -> bool {
+    for w in text.split(" ") {
+        if w == "today" || w == "tonight" || w == "tomorrow" || w == "in" || DAYS.split(",").contains(w) { return true }
+    }
+    false
+}

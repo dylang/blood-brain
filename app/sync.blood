@@ -1,0 +1,118 @@
+/// Keeps Today in step with the test list in Reminders. The steps are: read the list, save what changed, send what the phone does not have,
+/// save that it landed. The app may stop after any of them, and the next sync goes on from there.
+namespace blood_brain
+
+pub enum Stage { Idle, Reading, Saving(Vec<brain.Push>), Sending(Vec<brain.Push>) }
+
+pub struct Sync {
+    pub stage: Stage = .Idle
+    pub ticket: u64 = 0
+    since: i64 = 0
+    /// Something changed while a sync was running.
+    again: bool = false
+    /// The last time both sides were the same. 0 is never.
+    pub at: i64 = 0
+    /// Left alone, because they may hold private content.
+    pub held: u64 = 0
+}
+
+pub fn App.syncs(a: App) -> bool { a.links.phone == Phone.Reminders && a.links.phone_test is .Some(t) && t.worked }
+
+fn App.sync_soon(mut a: App) {
+    if !a.ready || !a.syncs() { return }
+    if !(a.sync.stage is .Idle) { a.sync.again = true; return }
+    a.errand += 1
+    a.sync.stage = .Reading
+    a.sync.ticket = a.errand
+    a.sync.since = a.now
+    a.sync.again = false
+    a.effects.push(.Reach(.Sync { ticket: a.errand }))
+}
+
+/// Nothing that is still on its way counts any more. What was sent is found again by the next sync.
+fn App.stop_sync(mut a: App) { a.sync.stage = .Idle; a.sync.ticket = 0; a.sync.again = false }
+
+/// An answer that never came.
+fn App.sync_late(mut a: App) { if !(a.sync.stage is .Idle) && a.now - a.sync.since > PATIENCE { a.stop_sync() } }
+
+/// What the list holds now.
+fn App.listed(mut a: App, ticket: u64, list: str, found: Vec<brain.Remote>, why: Option<blood_link.Why>) {
+    if ticket != a.sync.ticket || !(a.sync.stage is .Reading) { return }
+    if why is .Some(w) { a.sync_failed(w, "read list"); return }
+    a.phone_back()
+    let other = !a.links.list.is_empty() && a.links.list != list
+    if a.links.list != list { a.links.list = list.clone(); a.keep_links() }
+    let plan = a.state.plan_sync(found, a.now, a.zone, a.blocked, other)
+    a.sync.held = plan.held
+    if plan.changes.is_empty() { a.send_pushes(plan.pushes.clone()); return }
+    a.sync.ticket = a.send(plan.changes.clone())
+    a.sync.stage = .Saving(plan.pushes.clone())
+}
+
+/// The changes of a plan are on disk, so what the phone does not have may go out.
+fn App.sync_saved(mut a: App, ticket: u64) {
+    if ticket != a.sync.ticket { return }
+    if a.sync.stage is .Saving(p) { let all = p.clone(); a.send_pushes(all) }
+}
+
+priv fn App.send_pushes(mut a: App, move all: Vec<brain.Push>) {
+    if all.is_empty() { a.sync.at = a.now; let again = a.sync.again; a.stop_sync(); if again { a.sync_soon() }; return }
+    a.errand += 1
+    a.sync.ticket = a.errand
+    a.sync.stage = .Sending(all.clone())
+    a.effects.push(.Reach(.Push { ticket: a.errand, all }))
+}
+
+fn App.landed(mut a: App, ticket: u64, ids: Vec<str>, why: Option<blood_link.Why>) {
+    if ticket != a.sync.ticket { return }
+    let .Sending(p) = a.sync.stage else { return }
+    let changes: Vec<brain.Change> = []
+    let missed = false
+    for x in p { if ids.contains(x.id) { changes.push(brain.landed(x, a.now)) } else { missed = true } }
+    let _ = a.send(changes)
+    if why is .Some(w) { a.sync_failed(w, "write list"); return }
+    if !missed { a.sync.at = a.now }
+    let again = a.sync.again
+    a.stop_sync()
+    if again { a.sync_soon() }
+}
+
+priv fn App.sync_failed(mut a: App, w: blood_link.Why, code: str) {
+    a.stop_sync()
+    let passed: u64 = if w == blood_link.Why.PermissionOff { 0 } else if w == blood_link.Why.NoSample { 1 } else { 2 }
+    let was = a.links.phone_test.clone()
+    if was is .Some(t) && t.why == .Some(w) { return }
+    a.links.phone_test = .Some(Tested { passed, why: .Some(w), code: code.clone(), about: if was is .Some(t) { t.about.clone() } else { "" }, at: a.now, worked: true })
+    a.keep_links()
+}
+
+/// It had stopped, and works again by itself.
+priv fn App.phone_back(mut a: App) {
+    let .Some(t) = a.links.phone_test.clone() else { return }
+    if t.why is .None { return }
+    a.links.phone_test = .Some(Tested { passed: steps(.Phone(.Reminders)).len(), about: t.about.clone(), at: a.now, worked: true })
+    a.keep_links()
+}
+
+/// For the card in Connections.
+pub fn App.sync_words(a: App) -> str {
+    let out = if a.sync.at == 0 { "Today has not been in step yet" } else { "Today was in step with the list at ${a.clock(a.sync.at)}" }
+    if a.sync.held > 0 { out.push(". ${if a.sync.held == 1 { "1 line was" } else { "${a.sync.held} lines were" }} left where ${if a.sync.held == 1 { "it is" } else { "they are" }}, because of the private content check") }
+    out
+}
+
+// ---- private content ----
+
+pub const BLOCKED_FILE: str = "blocked-words.txt"
+const BLOCKED_START: str = "# Names and words that must not be saved, such as people’s names. One on each line.
+# Blood Brain holds any line that has one of them, or a phone or account number, until you change it.
+# This file stays on this Mac. Save it and go back to Blood Brain, and it counts at once.
+"
+
+pub fn held_words(h: brain.Held) -> str {
+    match h {
+        .Word(w) => "Held: “$w” is a blocked word. Change it to save.",
+        .Phone => "Held: looks like a phone number. Change it to save.",
+        .Account => "Held: looks like an account number. Change it to save.",
+    }
+}

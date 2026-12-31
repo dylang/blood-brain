@@ -1,0 +1,355 @@
+/// The real windows. This is the only place where the app, Apple's text boxes, the saver and the Mac meet.
+namespace blood_brain
+
+fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    let motion: ui.MotionPref = if a.look.calm { .Reduced } else { .Full }
+    sh.window_with(.Main, "Blood Brain", ui.app.WindowSpec { motion, capacity: 2048
+        kind: .Standard { initial_size: ui.app.Size.new(1180.0, 780.0), min: .Some(ui.app.Size.new(960.0, 560.0)), toolbar: .Unified {}, visible: a.main } })
+    sh.on_close(.Close(.Main))
+    sh.on_change { info => .Window { win: .Main, focused: info.focused } }
+    sh.window_with(.Panel, "Blood Brain panel", ui.app.WindowSpec { motion, capacity: 1024
+        kind: .FloatingPanel { size: ui.app.Size.new(PANEL_W, a.panel_tall), visible: a.panel } })
+    sh.on_close(.Close(.Panel))
+    sh.on_change { info => .Window { win: .Panel, focused: info.focused } }
+    if a.toast is .Some(t) { sh.at("toast", t.ends_ns, .ToastOver) }
+    if a.glow_ns is .Some(t) { sh.at("glow", t, .GlowOver) }
+    // The clock on screen shows minutes, so nothing is drawn between them.
+    if a.ring_ns is .Some(t) { sh.at("ring", t, .RingTime) }
+    sh.at("minute", a.minute_ns, .Tick)
+    // While macOS shows its question, look for the answer.
+    if !a.asking.is_empty() { sh.at("asking", a.now_ns + 300_000_000, .Beat) }
+    if a.next_beat() is .Some(t) { sh.at("beat", t, .Beat) }
+}
+
+fn draw(win: Win, a: App, mut v: ui.View<Msg>) { if win == Win.Main { main_window(a, mut v) } else { panel_window(a, mut v) } }
+
+fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>) { a.act(move m) }
+
+/// Where a row may be drawn, as keys from the outside in. The last ones that exist win.
+priv fn row_paths(a: App) -> Vec<(ui.Id, ui.Id)> {
+    let out: Vec<(ui.Id, ui.Id)> = []
+    let main = ui.Id.root().child("root").child("page").child("panes")
+    let left = main.child("left")
+    if a.tab == Tab.Find && a.pick is .None { let s = left.child("find").child("index").child("names"); out.push((s, s.child(a.person))); return out }
+    let .Some(p) = a.pick.clone() else { return out }
+    match p.side {
+        .Know => { let s = left.child("lists").child("What I know").child("know"); out.push((s, s.child(p.id))) },
+        .Owe => { let s = left.child("lists").child("What I owe").child("owe"); out.push((s, s.child(p.id))); let r = left.child("review"); out.push((r, r.child("card").child(p.id))) },
+        .Page => { let s = left.child("find").child("page"); out.push((s, s.child(p.id))) },
+        .Today => {
+            let s = main.child("right").child("today")
+            out.push((s, s.child(p.id))); out.push((s, s.child("loose").child(p.id))); 
+            if a.item(p.id) is .Some(x) && x.due_at is .Some(at) { out.push((s, s.child("plan").child("g$at").child("card").child(p.id))) }
+        },
+        .Work => { let s = left.child("work"); out.push((s, s.child(p.id))) },
+        .Panel => { let s = ui.Id.root().child("root").child("body"); out.push((ui.Id.none(), s.child("saved").child(p.id))); out.push((ui.Id.none(), s.child("prep").child(p.id))) },
+    }
+    out
+}
+
+/// The two lists of a tab that scroll.
+priv fn areas(tab: Tab) -> (ui.Id, ui.Id) {
+    let left = ui.Id.root().child("root").child("page").child("panes").child("left")
+    if tab == Tab.Find { return (left.child("find").child("index").child("names"), left.child("find").child("page")) }
+    if tab == Tab.Work { return (left.child("work"), left.child("work")) }
+    if tab == Tab.Connect { return (left.child("connect"), left.child("connect")) }
+    (left.child("lists").child("What I know").child("know"), left.child("lists").child("What I owe").child("owe"))
+}
+
+/// What the last drawn frame says about where things are.
+struct Seen { wants: Vec<Want>, plan: Option<ui.Rect>, foot: Option<ui.Rect>, row: Option<ui.Rect>, scroll: Option<(f32, f32)>, busy: bool, lists: Option<(ui.Rect, ui.Rect)>, aim: Vec<ui.Rect> }
+
+fn see(mut r: ui.app.Runner<Win, Msg>, a: App, win: Win, reveal: bool, aim: str) -> Seen {
+    let out = Seen { wants: [], plan: .None, foot: .None, row: .None, scroll: .None, busy: true, lists: .None, aim: [] }
+    let host = r.window_handle(win)
+    let .Some(ix) = r.find_slot(win) else { return out }
+    let .Some(slot) = r.take_slot(ix) else { return out }
+    for (id, label, text, caret) in move box_texts(a, win) {
+        if slot.session.scene.surface(id) is .Some(p) {
+            let own = !a.offers.is_empty() && (id == MAIN_BOX || id == PANEL_BOX)
+            // The arrows leave the capture field only from its last line, and never while a line has several.
+            let arrows = own || id == FILTER_BOX || ((id == MAIN_BOX || id == PANEL_BOX) && !text.contains("\n"))
+            out.wants.push(Want { id, host, at: p.rect, clip: p.clip, label, text, caret, grab: if arrows { GRAB_ARROWS } else { 0 }, size: if id == MAIN_BOX || id == PANEL_BOX { 17.0 } else { 14.0 } })
+        }
+    }
+    out.busy = slot.session.has_work() || slot.session.scene.wants_frame_now()
+    let root = ui.Id.root().child("root")
+    if win == Win.Main { out.plan = slot.session.scene.rect_of(root.child("page").child("panes").child("right").child("today").child("plan")) }
+    else { out.foot = slot.session.scene.rect_of(root.child("body").child("foot")) }
+    if !aim.is_empty() {
+        for path in aim.split("|") {
+            let id = ui.Id.root().child("root")
+            for key in path.split(">") { id = id.child(if key.starts_with("=") { if has_item(a, key[1..key.len()]) is .Some(x) { x.id } else { key } } else { key }) }
+            if slot.session.scene.rect_of(id) is .Some(at) { out.aim.push(at) }
+        }
+    }
+    if win == Win.Main && a.tab == Tab.Stream {
+        let lists = root.child("page").child("panes").child("left").child("lists")
+        if slot.session.scene.rect_of(lists.child("What I know")) is .Some(k) && slot.session.scene.rect_of(lists.child("What I owe")) is .Some(o) { out.lists = .Some((k, o)) }
+    }
+    if win == Win.Main {
+        let (one, two) = areas(a.tab)
+        if slot.session.scene.rect_of(one) is .Some(_) && slot.session.scene.rect_of(two) is .Some(_) {
+            if a.scroll_to is .Some(to) {
+                let now = r.now_ns()
+                for (id, want) in [(one, to.0), (two, to.1)] {
+                    let dy = want - slot.session.scene.scroll_of(id)
+                    if dy != 0.0 { let _ = slot.session.scene.eph.scroll_by(id, dy, 100_000.0, now) }
+                }
+            }
+            out.scroll = .Some((slot.session.scene.scroll_of(one), slot.session.scene.scroll_of(two)))
+        }
+    }
+    for (area, row) in row_paths(a) {
+        let .Some(at) = slot.session.scene.rect_of(row) else { continue }
+        out.row = .Some(at)
+        if !reveal { continue }
+        if slot.session.scene.rect_of(area) is .Some(view) {
+            let dy = if at.y < view.y + 4.0 { at.y - view.y - 24.0 } else if at.bottom() > view.bottom() - 4.0 { std.num.min(at.bottom() - view.bottom() + 24.0, at.y - view.y) } else { 0.0 }
+            if dy != 0.0 { let _ = slot.session.scene.eph.scroll_by(area, dy, 100_000.0, r.now_ns()) }
+        }
+    }
+    r.restore_slot(ix, move slot)
+    out
+}
+
+priv fn box_texts(a: App, win: Win) -> Vec<(u32, str, str, u64)> {
+    let out: Vec<(u32, str, str, u64)> = [(if win == Win.Main { MAIN_BOX } else { PANEL_BOX }, "Save a note or ask", a.draft.clone(), a.caret)]
+    if win == Win.Main { out.push((FILTER_BOX, "Find anything", a.filter.clone(), a.filter.len())) }
+    if a.edit is .Some(e) && (e.side == Side.Panel) == (win == Win.Panel) {
+        out.push((TEXT_BOX, "Text", e.text.clone(), e.caret))
+        out.push((DUE_BOX, "Due", e.due.clone(), e.due.len()))
+        out.push((FIND_BOX, "Add a person or project", e.find.clone(), e.find.len()))
+    }
+    out
+}
+
+/// Opens the app on a vault folder and runs until it quits.
+pub fn run_window(dir: str, sample: bool, move play: Option<Play>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, Kit, Mac, Skin, Fake, Wake, ui.desktop.Host, std.tasks.Tasks, blood_link.Mac, blood_link.Assistant, blood_link.Kit, objc.BlockRuntime, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let zone = local_zone()?
+    let line = Line.new()
+    let status: u8 = scope {
+        let saver = fork { work(dir, sample, line) }
+        // Claude can take half a minute, so it does not share a thread with the calendar.
+        let near = fork { reach(dir, zone, line.near, line) }
+        let far = fork { reach(dir, zone, line.far, line) }
+        let (status, busy) = try { loop_window(dir, zone, sample, line, move play)? } catch { _ => (1u8, false) }
+        line.host.store(0, .Release)
+        let _ = line.jobs.send(.Stop)
+        line.near.close()
+        line.far.close()
+        let _ = std.tasks.Task.join(move saver)
+        // Everything is saved. A test that is still waiting for an answer must not keep the app open.
+        if busy { std.os.exit(status) }
+        let _ = std.tasks.Task.join(move near)
+        let _ = std.tasks.Task.join(move far)
+        status
+    }
+    let Line { jobs, done, host, near, far } = move line
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move near)
+    std.sync.Channel.release(move far)
+    std.sync.Channel.release(move done)
+    let _ = std.sync.Atomic.into_inner(move host)
+    status
+}
+
+/// The exit status, and whether something outside the app has still not answered.
+priv fn loop_window(dir: str, zone: brain.Zone, sample: bool, line: Line, move play: Option<Play>) -> (u8, bool)
+    needs { ui.WindowHost, Kit, Mac, Skin, Fake, ui.desktop.Host, blood_link.Mac, blood_link.Kit, objc.BlockRuntime, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
+    let a = App.new(zone, now_ms())
+    a.sample = sample
+    a.look = read_look()
+    if play is .Some(p) { a.plain = !p.shots.is_empty() }
+    a.taken = shortcut_taken()
+    let boxes = Boxes {}
+    let hand = Hand {}
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    // Runs before the line above, so the saver never wakes a window that is gone.
+    defer line.host.store(0, .Release)
+    r.set_quit_policy(.Explicit)
+    r.font(SERIF, SERIF_FILE)
+    let began = std.perf.now_ns()
+    let ready = false
+    let turn: u64 = 0
+    // Turns to take before resting, so whatever an event started is seen through.
+    let awake: u64 = 60
+    let shut_at: u64 = 0
+    let shown: u64 = 0
+    let inbox: Vec<Done> = []
+    // Errands that wait until macOS has an answer from the person.
+    let held: Vec<(blood_link.Thing, Errand)> = []
+    while r.next(mut a, shell, draw, update) {
+        let hosts = [r.window_handle(.Main), r.window_handle(.Panel)]
+        a.now = now_ms()
+        a.now_ns = std.perf.now_ns()
+        a.luck = random_pair()?
+        if a.now_ns >= a.minute_ns { a.minute_ns = a.now_ns + (60_000 - a.now % 60_000).to_u64() * 1_000_000 + 1_000_000 }
+        if !ready && hosts[0] != 0 && hosts[1] != 0 {
+            ready = true
+            line.host.store(hosts[0], .Release)
+            a.liquid = dress(hosts[0]) && dress(hosts[1])
+            let _ = r.with_window(.Panel) { mut sh =>
+                if !a.look.solid { let _ = sh.set_glass(ui.GlassKnobs.glass(.Regular, 22.0)) }
+                let _ = sh.register_hotkey(1, 49, ui.Mods { ctrl: true, opt: true })
+            }
+            hand.show(hosts[0])
+            r.invalidate_all()
+        }
+        let news: Vec<Msg> = []
+        // Typing first, so a key never waits for anything else.
+        let all = boxes.hear()
+        for (win, host) in [(Win.Main, hosts[0]), (Win.Panel, hosts[1])] {
+            let mine: Vec<Heard> = []
+            let was = if win == Win.Main { a.main_box } else { a.panel_box }
+            let at: u32 = 0
+            for h in all { if h.host == host { if h.focused { at = h.id }; if changed(a, h) { mine.push(h.clone()) } } }
+            // Until the app's own move has happened, the old place means nothing.
+            if turn != a.turn { at = was }
+            if !mine.is_empty() || at != was { news.push(.Heard { win, at, all: mine }) }
+        }
+        let _ = line.done.drain(mut inbox)
+        for d in move std.mem.take(mut inbox) { news.push(.Told(move d)) }
+        if hand.hit() is .Some(m) { news.push(m) }
+        if a.next_ring is .Some(at) && at <= a.now { news.push(.RingTime) }
+        if play is .None && rung() is .Some(id) { news.push(.ShowMain); news.push(.Person("note/$id")) }
+        let news_came = !news.is_empty()
+        if news_came {
+            for m in move news { let _ = r.send(mut a, .Main, move m, update) }
+            r.invalidate_all()
+            r.wake_now()
+        }
+
+        // Blood reports Cmd Q as every window closing, and Cmd W as one, so a lone one waits a moment for the other.
+        if a.main_shut || a.panel_shut {
+            if shut_at == 0 { shut_at = a.now_ns }
+            let quit = a.main_shut && a.panel_shut
+            let alone = !quit && a.now_ns - shut_at > 80_000_000
+            if quit { let _ = a.leave(); send_jobs(mut a, line); r.request_quit() }
+            // Closing leaves the panel and the menu bar icon working.
+            else if alone {
+                if a.main_shut { let _ = a.leave(); a.main = false } else { a.close_panel() }
+                r.invalidate_all()
+            }
+            if quit || alone { a.main_shut = false; a.panel_shut = false; shut_at = 0 }
+        }
+        send_jobs(mut a, line)
+        for e in move std.mem.take(mut a.effects) {
+            match e {
+                .Copy(c) => { if play is .None { copy_out(c) } },
+                .Open(url) => { let _ = open_link(url) },
+                .Show(w) => { if w == Win.Main { bring_front(hosts[0]) } else { give_keys(hosts[1]) } },
+                .Ring { id, text } => { if play is .None { ring_out(id, text) } },
+                .Reach(e) => {
+                    if question(e) is .Some(thing) && play is .None && blood_link.Mac.access(thing) == blood_link.Access.NotAsked {
+                        blood_link.ask_access(thing)
+                        held.push((thing, move e))
+                    } else { send_out(line, move e) }
+                },
+                .PickFile => { if play is .None && pick_file(dir) is .Some(path) { let _ = r.send(mut a, .Main, .File(path), update) }; r.invalidate_all() },
+                .Reveal(name) => { if play is .None { try { ui.desktop.reveal_file("$dir/$name")? } catch { _ => {} } } },
+                .Quit => r.request_quit(),
+            }
+        }
+
+        let still: Vec<(blood_link.Thing, Errand)> = []
+        let asking: Vec<Card> = []
+        for (thing, e) in move std.mem.take(mut held) {
+            if blood_link.Mac.access(thing) != blood_link.Access.NotAsked { send_out(line, move e); continue }
+            asking.push(if thing == blood_link.Thing.Events { .Calendar } else { .Phone })
+            still.push((thing, move e))
+        }
+        held = still
+        if asking != a.asking { a.asking = asking; r.invalidate_all(); r.wake_now() }
+
+        // A new tab gets its scroll position first, then the row is brought into view.
+        let reveal = shown != a.reveal && a.scroll_to is .None
+        // Where the next scripted click goes.
+        let aim = if play is .Some(p) { p.aim() } else { "" }
+        let one = see(mut r, a, .Main, reveal, aim)
+        let two = see(mut r, a, .Panel, false, aim)
+        if reveal { shown = a.reveal; r.invalidate_all() }
+        if one.plan is .Some(p) { a.plan_at = p }
+        if one.lists is .Some(p) { a.lists_at = p }
+        if one.scroll is .Some(s) {
+            a.scroll = s
+            if a.scroll_to is .Some(_) { a.scroll_to = .None; r.invalidate_all(); r.wake_now() }
+        }
+        // The panel is as tall as what is in it.
+        let tall = if two.foot is .Some(b) { b.bottom() + 14.0 } else { a.panel_tall }
+        if a.menu is .Some(m) && m.pick.side == Side.Panel { tall = std.num.max(tall, 56.0 + m.choices.len().to_f32() * 32.0) }
+        if std.f32.abs(tall - a.panel_tall) > 0.5 { a.panel_tall = tall; r.invalidate_all(); r.wake_now() }
+        if a.menu.clone() is .Some(m) && m.x < 0.0 {
+            let row = if m.pick.side == Side.Panel { two.row } else { one.row }
+            if row is .Some(at) { a.menu = .Some(Menu { x: at.x + 40.0, y: at.bottom() - 4.0, ..m }); r.invalidate_all(); r.wake_now() }
+        }
+        let wants: Vec<Want> = []
+        for w in one.wants { wants.push(w.clone()) }
+        for w in two.wants { wants.push(w.clone()) }
+        boxes.show(wants.view_of())
+        if play is .Some(_) { a.off = boxes.off(wants.view_of()) }
+        if turn != a.turn && boxes.focus(hosts[0], a.main_box) && boxes.focus(hosts[1], a.panel_box) {
+            if turn == 0 && play is .Some(_) { std.sys.Stdio.eprintln("launch to typing: ${(std.perf.now_ns() - began) / 1_000_000} ms") }
+            turn = a.turn
+        }
+
+        if a.look != read_look() { a.look = read_look(); r.invalidate_all() }
+        if a.taken { a.taken = shortcut_taken() }
+        if !news_came && !(a.main && one.busy) && !(a.panel && two.busy) && turn == a.turn && a.scroll_to is .None && a.jobs.is_empty() && shut_at == 0 { if awake > 0 { awake -= 1 } } else { awake = 4 }
+        if awake == 0 && play is .None { awake = if rest() { 4 } else { 1 } }
+        if play.clone() is .Some(p) {
+            let next = p.turn(a, hosts, boxes, if p.at < p.steps.len() && p.steps[p.at].panel { two.aim.clone() } else { one.aim.clone() })
+            let .Some(q) = next else { return (p.status, a.waits()) }
+            if q.call_main { let _ = r.send(mut a, .Main, .ShowMain, update); r.invalidate_all() }
+            if q.call_links { let _ = r.send(mut a, .Main, .Go(.Connect), update); r.invalidate_all() }
+            if !q.shoot.is_empty() {
+                let _ = r.with_window(if p.steps[p.at].panel { .Panel } else { .Main }) { mut sh => if !sh.screenshot(q.shoot) { std.sys.Stdio.eprintln("FAIL  no picture ${q.shoot}") } }
+            }
+            play = .Some(Play { call_main: false, call_links: false, shoot: "", ..q })
+            r.wake_now()
+        }
+    }
+    // A scripted run that quits must have got to its last step, which is to quit.
+    if play is .Some(p) {
+        let done = p.at + 1 == p.steps.len() && p.steps[p.at].keys == "<Cmd q>"
+        std.sys.Stdio.eprintln(if done { "ok    quit. PASS ${p.steps.len()} steps" } else { "FAIL  quit early at step ${p.at + 1}" })
+        return (if done { 0 } else { 1 }, a.waits())
+    }
+    (0, a.waits())
+}
+
+/// Whether something outside the app still owes an answer.
+priv fn App.waits(a: App) -> bool { !a.running.is_empty() || a.sync.stage is .Reading || a.sync.stage is .Sending(_) }
+
+/// What macOS may have to ask before this errand. The app's own errands never make it ask.
+priv fn question(e: Errand) -> Option<blood_link.Thing> {
+    match e { .Mac { quiet, .. } => if quiet { .None } else { .Some(.Events) }, .Reminders { .. } => .Some(.Reminders), _ => .None }
+}
+
+priv fn send_out(line: Line, move e: Errand) { if e is .Claude { .. } { let _ = line.far.send(move e) } else { let _ = line.near.send(move e) } }
+
+priv fn pick_file(dir: str) -> Option<str> needs { ui.desktop.Host } {
+    let got = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a calendar file"), directory: .Some(dir.clone()), allowed_extensions: ["ics"] })? } catch { _ => .None }
+    if got is .Some(list) && !list.is_empty() { .Some(list[0].clone()) } else { .None }
+}
+
+/// A macOS notification. If they are turned off, the bar in the window still shows the reminder.
+priv fn ring_out(id: str, text: str) needs { ui.desktop.Host } {
+    try { ui.desktop.notify(ui.desktop.Notification { title: "Reminder", body: brain.excerpt(text, ""), identifier: .Some(id.clone()) })? } catch { _ => {} }
+}
+
+/// The reminder whose notification was clicked.
+priv fn rung() -> Option<str> needs { ui.desktop.Host } { try { ui.desktop.poll_notification_click()? } catch { _ => .None } }
+
+priv fn send_jobs(mut a: App, line: Line) { for j in move std.mem.take(mut a.jobs) { let _ = line.jobs.send(move j) } }
+
+/// Whether a box holds something the app does not know yet.
+priv fn changed(a: App, h: Heard) -> bool {
+    if h.keys != 0 || !h.rest.is_empty() || a.tall[h.id.to_u64()] != h.height { return true }
+    match h.id {
+        MAIN_BOX | PANEL_BOX => h.text != a.draft || h.caret != a.caret,
+        FILTER_BOX => h.text != a.filter,
+        _ => if a.edit is .Some(e) { if h.id == TEXT_BOX { h.text != e.text || h.caret != e.caret } else if h.id == DUE_BOX { h.text != e.due } else { h.text != e.find } } else { false }
+    }
+}

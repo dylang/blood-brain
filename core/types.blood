@@ -1,0 +1,109 @@
+namespace brain
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { Action, Fact, Note }
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Status { Open, Done, Archived }
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Source { Manual, MeetingNotes, Reminders }
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum TagKind { Person, Project, Meeting }
+
+@derive(std.Json, Eq)
+pub struct Tag { pub kind: TagKind, pub slug: str }
+
+/// Times are milliseconds since 1970 in UTC. Days are local dates, written `YYYY-MM-DD`.
+@derive(std.Json, Eq)
+pub struct Item {
+    pub id: str
+    pub kind: Kind
+    /// What was typed. It never changes.
+    pub raw_text: str
+    pub clean_text: str
+    pub status: Status = .Open
+    pub today_date: Option<str> = .None
+    pub rolled_days: u64 = 0
+    pub due_at: Option<i64> = .None
+    pub due_has_time: bool = false
+    pub meeting_id: Option<str> = .None
+    pub source: Source = .Manual
+    pub tags: Vec<Tag> = []
+    pub sort_key: i64 = 0
+    pub created_at: i64
+    /// The local date it was saved on. It names the daily file, so a time zone change cannot move it.
+    pub created_day: str
+    pub done_at: Option<i64> = .None
+    /// When to remind. It is cleared once it has been shown.
+    pub remind_at: Option<i64> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Detail { pub label: str, pub value: str }
+
+@derive(std.Json, Eq)
+pub struct Entity {
+    /// Never changes, even when the name does.
+    pub slug: str
+    pub kind: TagKind
+    pub name: str
+    pub role: str = ""
+    pub details: Vec<Detail> = []
+    pub aliases: Vec<str> = []
+}
+
+/// Meeting details only. The notes text is not kept.
+@derive(std.Json, Eq)
+pub struct Meeting {
+    pub id: str
+    pub title: str
+    pub day: str
+    pub start_at: i64
+    pub end_at: i64
+    pub people: Vec<str> = []
+}
+
+/// Lower case letters, digits and single dashes. Accented letters stay.
+pub fn slug_of(name: str) -> str {
+    let out = ""
+    let gap = false
+    for c: u32 in std.text.lower(name).chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            std.text.push_scalar(mut out, c)
+        } else { gap = true }
+    }
+    out
+}
+
+const ULID_CHARS: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// 26 characters: 48 bits of time, then 80 random bits. Later IDs sort after earlier ones.
+pub fn ulid(ms: i64, high: u64, low: u64) -> str {
+    let out = ""
+    let time = ms.to_u64() & 0xffff_ffff_ffff
+    for i in 0..10 { push_five(mut out, time >> (45 - i * 5)) }
+    for i in 0..8 { push_five(mut out, (high & 0xff_ffff_ffff) >> (35 - i * 5)) }
+    for i in 0..8 { push_five(mut out, (low & 0xff_ffff_ffff) >> (35 - i * 5)) }
+    out
+}
+
+priv fn push_five(mut out: str, bits: u64) {
+    let i = bits & 31
+    out.push(ULID_CHARS[i..i + 1])
+}
+
+pub fn is_ulid(s: str) -> bool {
+    if s.len() != 26 { return false }
+    for c: u32 in s.chars() {
+        if c > 127 || !ULID_CHARS.contains(std.text.from_scalar(c)) { return false }
+    }
+    true
+}

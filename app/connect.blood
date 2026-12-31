@@ -1,0 +1,234 @@
+/// The Connections page: which source each connection uses, how its last test went, and what to do when one stops.
+/// The app never changes a source by itself. It says what stopped and offers the next choice as one button.
+namespace blood_brain
+
+@derive(Copy, Eq, Show) pub enum Card { Calendar, Phone, Ai }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case") pub enum Phone { Here, Reminders }
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case") pub enum Ai { Claude, Search }
+
+/// How the last test went. `worked` stays true once a source has worked, so a failure later reads as one that stopped.
+@derive(std.Json, Eq)
+pub struct Tested { pub passed: u64, pub why: Option<blood_link.Why> = .None, pub code: str = "", pub about: str = "", pub at: i64, pub worked: bool = false }
+
+/// Kept in connections.json, beside the notes. An empty `file` means the sample calendar file.
+@derive(std.Json, Eq)
+pub struct Links {
+    pub calendar: Calendar = .Sample
+    pub file: str = ""
+    /// Which list in Reminders was last kept in step. Another one starts over.
+    pub list: str = ""
+    pub phone: Phone = .Here
+    pub ai: Ai = .Claude
+    pub calendar_test: Option<Tested> = .None
+    pub phone_test: Option<Tested> = .None
+    pub ai_test: Option<Tested> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum Use { Calendar(Calendar), Phone(Phone), Ai(Ai) }
+
+/// Something to find out from outside the app. `quiet` ones come from the app itself, so they never make macOS ask a question.
+pub enum Errand {
+    Mac { ticket: u64, from: i64, to: i64, quiet: bool }
+    File { ticket: u64, path: str, from: i64, to: i64 }
+    Reminders { ticket: u64 }
+    Claude { ticket: u64 }
+    /// Read the whole list, and later send changes to it. Only after the test has passed.
+    Sync { ticket: u64 }
+    Push { ticket: u64, all: Vec<brain.Push> }
+}
+
+pub struct Running { pub card: Card, pub ticket: u64, pub since: i64, pub quiet: bool }
+
+pub const CARDS: [Card; 3] = [.Calendar, .Phone, .Ai]
+/// After this a test is given up. Claude itself has 30 seconds.
+const PATIENCE: i64 = 45_000
+const REREAD: i64 = 5 * 60_000
+const DAY_MS: i64 = 86_400_000
+
+pub fn App.tested(a: App, c: Card) -> Option<Tested> { match c { .Calendar => a.links.calendar_test.clone(), .Phone => a.links.phone_test.clone(), .Ai => a.links.ai_test.clone() } }
+
+priv fn App.set_tested(mut a: App, c: Card, t: Option<Tested>) {
+    match c { .Calendar => a.links.calendar_test = t.clone(), .Phone => a.links.phone_test = t.clone(), .Ai => a.links.ai_test = t.clone() }
+}
+
+pub fn App.is_testing(a: App, c: Card) -> bool { a.running.any(|r| r.card == c && !r.quiet) }
+
+pub fn card_name(c: Card) -> str { match c { .Calendar => "Calendar", .Phone => "Today list on your phone", .Ai => "AI answers" } }
+
+pub fn use_name(u: Use) -> str {
+    match u {
+        .Calendar(c) => match c { .Sample => "Sample meetings", .Mac => "Mac Calendar", .File => "Calendar file", .Typed => "Type it yourself" }
+        .Phone(p) => match p { .Here => "This Mac only", .Reminders => "Apple Reminders" }
+        .Ai(x) => match x { .Claude => "Claude Code", .Search => "Search with sources" }
+    }
+}
+
+pub fn use_words(u: Use) -> str {
+    match u {
+        .Calendar(c) => match c {
+            .Sample => "Invented meetings that come with the sample notes"
+            .Mac => "Reads the calendar named “Blood Brain test” and no other"
+            .File => "Reads an .ics file made for testing"
+            .Typed => "No calendar. Type ~ and a meeting that already has notes"
+        }
+        .Phone(p) => match p { .Here => "Today stays on this Mac", .Reminders => "Keeps Today in step with the list named “Blood Brain test” and no other" }
+        .Ai(x) => match x { .Claude => "Written answers are not built yet. The test asks one invented question", .Search => "Finds your notes without any AI" }
+    }
+}
+
+pub fn App.using(a: App, c: Card) -> Use { match c { .Calendar => .Calendar(a.links.calendar), .Phone => .Phone(a.links.phone), .Ai => .Ai(a.links.ai) } }
+
+pub fn choices(c: Card) -> Vec<Use> {
+    match c {
+        .Calendar => [.Calendar(.Sample), .Calendar(.Mac), .Calendar(.File), .Calendar(.Typed)]
+        .Phone => [.Phone(.Reminders), .Phone(.Here)]
+        .Ai => [.Ai(.Claude), .Ai(.Search)]
+    }
+}
+
+/// What a test does, in order.
+pub fn steps(u: Use) -> Vec<str> {
+    match u {
+        .Calendar(c) => match c { .Sample => ["Read today’s sample meetings"], .Mac => ["Calendar permission", "Find the test calendar", "Read today’s events"], .File => ["Find the file", "Read today’s events"], .Typed => ["Nothing to connect"] }
+        .Phone(p) => match p { .Here => ["Nothing to connect"], .Reminders => ["Reminders permission", "Find the test list", "Add, read and remove a test reminder"] }
+        .Ai(x) => match x { .Claude => ["Find the claude command", "Signed in", "Answer a sample question"], .Search => ["Nothing to connect"] }
+    }
+}
+
+/// The next choice down, which needs less from outside.
+pub fn backup(u: Use) -> Option<Use> {
+    match u {
+        .Calendar(c) => match c { .Mac => .Some(.Calendar(.File)), .File => .Some(.Calendar(.Typed)), _ => .None }
+        .Phone(p) => if p == Phone.Reminders { .Some(.Phone(.Here)) } else { .None }
+        .Ai(x) => if x == Ai.Claude { .Some(.Ai(.Search)) } else { .None }
+    }
+}
+
+/// What to do about it.
+pub fn advice(u: Use, why: blood_link.Why) -> str {
+    let list = if u is .Phone(_) { "list in Reminders" } else { "calendar in Calendar" }
+    match why {
+        .PermissionOff => if u == Use.Calendar(.File) { "macOS does not let Blood Brain read this file. Choose another, or move it to your home folder." } else { "Turn on access in System Settings, under Privacy & Security, then test again." }
+        .SignedOut => "Open Terminal, type claude, and sign in. Then test again."
+        .Offline => "The service cannot be reached. Check that this Mac is online, then test again."
+        .RateLimited => "Claude has reached its limit for now. Your notes are safe. Test again later."
+        .NotInstalled => "The claude command was not found on this Mac. Install Claude Code, then test again."
+        .BadOutput => "The answer was not in the expected form, so it was not used. Test again. If it keeps failing, update Claude Code."
+        .NoSample => "For now, only a test $list is used. Make one named “${blood_link.SAMPLE}”, then test again."
+        .NotSample => "For now, only a test calendar is read. The file must be from a calendar named “${blood_link.SAMPLE}”."
+        .NotFound => "The file is not there any more. Choose it again."
+        .NotCalendar => "This is not a calendar file. Export one that ends in .ics and choose that."
+        .TimedOut => "There was no answer in time. Test again."
+        .Refused => "macOS did not accept the test reminder. Check that you can add one to the list yourself."
+    }
+}
+
+/// A choice that reaches nothing outside the app cannot stop working.
+pub fn needs_nothing(u: Use) -> bool { u == Use.Calendar(.Sample) || u == Use.Calendar(.Typed) || u == Use.Phone(.Here) || u == Use.Ai(.Search) }
+
+pub fn App.works(a: App, c: Card) -> bool { needs_nothing(a.using(c)) || (a.tested(c) is .Some(t) && t.why is .None) }
+
+/// The words beside a card's name.
+pub fn App.standing(a: App, c: Card) -> str {
+    if a.asking.contains(c) { return "macOS is asking you" }
+    if a.is_testing(c) { return "Testing" }
+    let .Some(t) = a.tested(c) else { return if needs_nothing(a.using(c)) { "Working" } else { "Not tested yet" } }
+    if t.why is .None { "Working, tested ${brain.due_text(t.at, true, a.zone.day(a.now), a.zone)}" } else if t.worked { "Stopped working" } else { "Not working" }
+}
+
+/// True when a calendar was chosen and cannot be read.
+pub fn App.calendar_down(a: App) -> bool { (a.links.calendar == Calendar.Mac || a.links.calendar == Calendar.File) && a.links.calendar_test is .Some(t) && t.why is .Some(_) }
+
+/// `Offline` for `Why.Offline`.
+fn plain(name: str) -> str { let at = name.find(".") ?? return name.clone(); name[at + 1..name.len()].clone() }
+
+/// For a support request: the step, the code and the time. Never what was read, a file name or an account.
+pub fn App.details(a: App, c: Card) -> str {
+    let u = a.using(c)
+    let all = steps(u)
+    let .Some(t) = a.tested(c) else { return "Blood Brain $VERSION\n${card_name(c)}: ${use_name(u)}\nNot tested yet" }
+    let step = std.num.min(t.passed, all.len() - 1)
+    let what = if t.why is .Some(w) { "Step ${step + 1} of ${all.len()} failed: ${all[step]}\nCode: ${plain("$w")}, ${t.code}" } else { "All ${all.len()} steps passed" }
+    "Blood Brain $VERSION\n${card_name(c)}: ${use_name(u)}\n$what\nTime: ${brain.day_text(a.zone.day(t.at))}, ${a.clock(t.at)}"
+}
+
+// ---- what happens ----
+
+fn App.test(mut a: App, c: Card, quiet: bool) {
+    if a.running.any(|r| r.card == c) {
+        // One the person asked for shows on the card, also when the app had started it.
+        if !quiet { for i in 0..a.running.len() { if a.running[i].card == c { a.running[i].quiet = false } } }
+        return
+    }
+    a.errand += 1
+    let ticket = a.errand
+    let from = a.zone.ms(brain.at_time(a.zone.local(a.now).date, 0, 0))
+    // Two more days, so a reminder can be set for tomorrow's first meeting.
+    let to = from + 3 * DAY_MS
+    let e: Errand = match a.using(c) {
+        .Calendar(k) => match k { .Mac => .Mac { ticket, from, to, quiet }, .File => .File { ticket, path: a.links.file.clone(), from, to }, _ => { a.pass(c); return } }
+        .Phone(p) => if p == Phone.Reminders { .Reminders { ticket } } else { a.pass(c); return }
+        .Ai(x) => if x == Ai.Claude { .Claude { ticket } } else { a.pass(c); return }
+    }
+    a.running.push(Running { card: c, ticket, since: a.now, quiet })
+    a.effects.push(.Reach(e))
+}
+
+/// Nothing outside is needed, so it always works.
+priv fn App.pass(mut a: App, c: Card) {
+    a.set_tested(c, .Some(Tested { passed: steps(a.using(c)).len(), at: a.now, worked: true }))
+    a.keep_links()
+}
+
+fn App.keep_links(mut a: App) { a.jobs.push(.KeepLinks { links: a.links.clone() }) }
+
+fn App.choose_use(mut a: App, u: Use) {
+    let c: Card = match u { .Calendar(_) => .Calendar, .Phone(_) => .Phone, .Ai(_) => .Ai }
+    a.changing = .None
+    if a.using(c) == u { return }
+    match u { .Calendar(x) => a.links.calendar = x, .Phone(x) => a.links.phone = x, .Ai(x) => a.links.ai = x }
+    if c == Card.Calendar { a.cal = [] }
+    if c == Card.Phone { a.sync = Sync {} }
+    a.start_over(c)
+    a.refresh()
+}
+
+/// A new source has no history, and an answer about the old one no longer counts.
+fn App.start_over(mut a: App, c: Card) {
+    a.set_tested(c, .None)
+    a.give_up(c)
+    a.keep_links()
+    a.test(c, false)
+}
+
+priv fn App.give_up(mut a: App, c: Card) {
+    let i: u64 = 0
+    while i < a.running.len() { if a.running[i].card == c { let _ = a.running.try_remove(i) } else { i += 1 } }
+}
+
+/// The answer to an errand. One that was given up on is ignored.
+fn App.heard_back(mut a: App, ticket: u64, r: blood_link.Report, move events: Vec<brain.Event>) {
+    let found: Option<Card> = .None
+    for x in a.running { if x.ticket == ticket { found = .Some(x.card) } }
+    let .Some(c) = found else { return }
+    a.give_up(c)
+    let was = a.tested(c)
+    let fine = r.why is .None
+    a.set_tested(c, .Some(Tested { passed: r.passed, why: r.why, code: r.code.clone(), about: r.about.clone(), at: a.now, worked: fine || (was is .Some(t) && t.worked) }))
+    // What was read before stays on screen when the calendar stops, with a line that says so.
+    if c == Card.Calendar && fine { a.cal = events }
+    a.keep_links()
+    if c == Card.Phone && fine { a.sync_soon() }
+    a.refresh()
+}
+
+/// Reads the calendar again after a while, and gives up on a test that never came back.
+fn App.look_outside(mut a: App) {
+    for x in a.running.clone() { if a.now - x.since > PATIENCE && !a.asking.contains(x.card) { a.heard_back(x.ticket, blood_link.Report { why: .Some(.TimedOut), code: "no answer" }, []) } }
+    a.sync_late()
+    a.sync_soon()
+    if !a.ready || a.links.calendar == Calendar.Sample || a.links.calendar == Calendar.Typed { return }
+    let last = if a.links.calendar_test is .Some(t) { t.at } else { 0 }
+    if a.now - last >= REREAD || a.zone.day(last) != a.zone.day(a.now) { a.test(.Calendar, true) }
+}

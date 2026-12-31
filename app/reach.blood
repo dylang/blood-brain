@@ -1,0 +1,53 @@
+/// Runs errands outside the app on threads of their own, so a slow calendar or Claude never holds up typing or saving.
+namespace blood_brain
+
+pub const SAMPLE_FILE: str = "Sample calendar.ics"
+
+/// Runs until it is told to stop, which is when `errands` closes.
+pub fn reach(dir: str, zone: brain.Zone, errands: std.sync.Channel<Errand>, line: Line) needs { std.sys.Fs, blood_link.Mac, blood_link.Assistant, Wake } {
+    loop {
+        let e = errands.recv() ?? return
+        match move e {
+            .Mac { ticket, from, to, .. } => { let (report, events) = blood_link.check_mac(from, to); tell(line, .Back { ticket, report, events }) },
+            .File { ticket, path, from, to } => {
+                let (report, events) = blood_link.check_file(if path.is_empty() { "$dir/$SAMPLE_FILE" } else { path }, from, to, zone)
+                tell(line, .Back { ticket, report, events })
+            },
+            .Reminders { ticket } => tell(line, .Back { ticket, report: blood_link.check_reminders(), events: [] }),
+            .Sync { ticket } => {
+                let why: Option<blood_link.Why> = .None
+                let none: Vec<brain.Remote> = []
+                let (list, found) = try { blood_link.Mac.reminders(zone)? } catch { w => { why = .Some(w); ("", none) } }
+                tell(line, .Listed { ticket, list, found, why })
+            },
+            .Push { ticket, all } => {
+                let why: Option<blood_link.Why> = .None
+                let ids = try { blood_link.Mac.push(all, zone)? } catch { w => { why = .Some(w); [] } }
+                tell(line, .Landed { ticket, ids, why })
+            },
+            .Claude { ticket } => tell(line, .Back { ticket, report: blood_link.check_claude(), events: [] }),
+        }
+    }
+}
+
+/// Invented meetings that repeat every day, so the file never goes out of date. It can also be opened in Calendar.
+pub fn sample_file(zone: brain.Zone, now: i64) -> str {
+    let out = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Blood Brain//Sample//EN\r\nX-WR-CALNAME:${blood_link.SAMPLE}\r\n"
+    let day = zone.day(now).replace("-", "")
+    let names: Map<str, str> = Map.new()
+    for l in PEOPLE.split("\n") { let f = l.split("|"); names.insert(f[0].clone(), f[1].clone()) }
+    for l in MEETINGS.split("\n") {
+        let f = l.split("|")
+        // No time zone, which means the time on this Mac wherever it is.
+        out.push("BEGIN:VEVENT\r\nUID:${f[0]}@example.com\r\nDTSTAMP:${day}T000000Z\r\nSUMMARY:${f[1]} (file)\r\nDTSTART:${day}T${wall(f[2])}\r\nDTEND:${day}T${wall(f[3])}\r\nRRULE:FREQ=DAILY\r\n")
+        for p in f[4].split(",") { out.push("ATTENDEE;CN=${names.lookup(p) ?? p};PARTSTAT=ACCEPTED:mailto:$p@example.com\r\n") }
+        out.push("END:VEVENT\r\n")
+    }
+    out.push("END:VCALENDAR\r\n")
+    out
+}
+
+priv fn wall(minutes: str) -> str {
+    let m = std.num.parse_u64(minutes) ?? 0
+    "${if m < 600 { "0" } else { "" }}${m / 60}${if m % 60 < 10 { "0" } else { "" }}${m % 60}00"
+}

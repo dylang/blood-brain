@@ -1,0 +1,128 @@
+/// Calendar files as Google, Apple and Outlook write them. All invented.
+namespace brain
+
+const EASTERN: str = "BEGIN:VTIMEZONE\r\nTZID:America/New_York\r\nBEGIN:DAYLIGHT\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nTZNAME:EDT\r\nDTSTART:19700308T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nTZNAME:EST\r\nDTSTART:19701101T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+
+fn cal(events: str) -> str { "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Blood Brain test\r\n$EASTERN$events\r\nEND:VCALENDAR\r\n" }
+
+fn one(props: str) -> str { cal("BEGIN:VEVENT\r\nUID:a@example.com\r\nSUMMARY:Standup\r\n$props\r\nEND:VEVENT") }
+
+fn utc_ms(day: str, h: u64, m: u64) -> i64 fails { std.Malformed } { Zone.fixed(0).ms(at_time(std.time.parse_date(day)?, h, m)) }
+
+fn read_days(text: str, from: str, to: str) -> Ics fails { IcsError, std.Malformed } {
+    read_ics(std.bytes.of_str(text).view_of(), utc_ms(from, 0, 0)?, utc_ms(to, 0, 0)?, Zone.fixed(0), "me@example.com")?
+}
+
+/// The start of each event, as `MMDD HH:MM` in UTC.
+fn starts(c: Ics) -> str {
+    let out: Vec<str> = []
+    for e in c.events {
+        let t = Zone.fixed(0).local(e.start_at)
+        out.push("${two(t.date.month.to_u64())}${two(t.date.day.to_u64())} ${two(t.time.hour.to_u64())}:${two(t.time.minute.to_u64())}")
+    }
+    std.text.join(out, ", ")
+}
+
+fn rule(start: str, r: str, from: str, to: str) -> str fails { IcsError, std.Malformed } {
+    let c = read_days(one("DTSTART:$start\r\nDURATION:PT30M\r\nRRULE:$r"), from, to)?
+    if c.skipped > 0 { "skipped" } else { starts(c) }
+}
+
+test "one event, with folded lines, escapes and people" {
+    let c = read_days(cal("BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261229T150000Z\r\nDTEND:20261229T153000Z\r\nSUMMARY:Plan\\, revi\r\n ew\\; and\\nmore é\r\nATTENDEE;CN=\"Vega; Tomas\";PARTSTAT=ACCEPTED:mailto:tomas@example.com\r\nATTENDEE;PARTSTAT=TENTATIVE:mailto:ME@example.com\r\nATTENDEE;CUTYPE=ROOM;CN=Room 4:mailto:room@example.com\r\nBEGIN:VALARM\r\nTRIGGER:-PT10M\r\nSUMMARY:Not this\r\nEND:VALARM\r\nEND:VEVENT"), "2026-12-29", "2026-12-30")?
+    assert c.name == "Blood Brain test" && c.skipped == 0 && c.events.len() == 1
+    let e = c.events[0].clone()
+    assert e.title == "Plan, review; and more é" && e.end_at - e.start_at == 30 * MINUTE
+    assert e.people == 2 && e.guests == ["Vega; Tomas", "me@example.com"] && e.reply == Reply.Tentative
+}
+
+test "a line folded inside a letter" {
+    let raw: Vec<u8> = []
+    for b in std.bytes.of_str("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261229T150000Z\nSUMMARY:caf").view_of() { raw.push(b) }
+    raw.push(0xc3)
+    for b in std.bytes.of_str("\r\n ").view_of() { raw.push(b) }
+    raw.push(0xa9)
+    for b in std.bytes.of_str("\nEND:VEVENT\nEND:VCALENDAR").view_of() { raw.push(b) }
+    let c = read_ics(raw.view_of(), utc_ms("2026-12-29", 0, 0)?, utc_ms("2026-12-30", 0, 0)?, Zone.fixed(0), "")?
+    assert c.events[0].title == "café"
+}
+
+test "the file's own zone, on both sides of a clock change" {
+    // 9:00 in New York is 14:00 UTC in winter and 13:00 in summer.
+    let c = read_days(one("DTSTART;TZID=America/New_York:20260105T090000\r\nDTEND;TZID=America/New_York:20260105T093000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO"), "2026-03-01", "2026-03-17")?
+    assert starts(c) == "0302 14:00, 0309 13:00, 0316 13:00"
+    let d = read_days(one("DTSTART;TZID=America/New_York:20260105T090000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO"), "2026-10-26", "2026-11-03")?
+    assert starts(d) == "1026 13:00, 1102 14:00"
+    // A zone the file does not explain is left out, not guessed.
+    let e = read_days(one("DTSTART;TZID=Mars/Base:20261229T090000"), "2026-12-29", "2026-12-30")?
+    assert e.events.is_empty() && e.skipped == 1
+}
+
+test "repeat rules" {
+    assert rule("20261201T090000Z", "FREQ=DAILY", "2026-12-29", "2026-12-31")? == "1229 09:00, 1230 09:00"
+    assert rule("20261201T090000Z", "FREQ=DAILY;INTERVAL=3;COUNT=4", "2026-12-01", "2027-01-31")? == "1201 09:00, 1204 09:00, 1207 09:00, 1210 09:00"
+    assert rule("20261201T090000Z", "FREQ=DAILY;UNTIL=20261203", "2026-12-01", "2027-01-31")? == "1201 09:00, 1202 09:00, 1203 09:00"
+    assert rule("20261201T090000Z", "FREQ=DAILY;UNTIL=20261203T085959Z", "2026-12-01", "2027-01-31")? == "1201 09:00, 1202 09:00"
+    assert rule("20261228T090000Z", "FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR", "2027-01-01", "2027-01-05")? == "0101 09:00, 0104 09:00"
+    assert rule("20261201T090000Z", "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH", "2026-12-01", "2026-12-20")? == "1201 09:00, 1203 09:00, 1215 09:00, 1217 09:00"
+    // From RFC 5545: the start of the week changes the answer.
+    assert rule("19970805T090000Z", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO", "1997-08-01", "1997-09-30")? == "0805 09:00, 0810 09:00, 0819 09:00, 0824 09:00"
+    assert rule("19970805T090000Z", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU", "1997-08-01", "1997-09-30")? == "0805 09:00, 0817 09:00, 0819 09:00, 0831 09:00"
+    assert rule("20260131T090000Z", "FREQ=MONTHLY", "2026-01-01", "2026-06-01")? == "0131 09:00, 0331 09:00, 0531 09:00"
+    assert rule("20260105T090000Z", "FREQ=MONTHLY;BYDAY=1MO", "2026-06-01", "2026-08-01")? == "0601 09:00, 0706 09:00"
+    assert rule("20260130T090000Z", "FREQ=MONTHLY;BYDAY=-1FR", "2026-02-01", "2026-04-01")? == "0227 09:00, 0327 09:00"
+    assert rule("20260130T090000Z", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", "2026-05-01", "2026-07-01")? == "0529 09:00, 0630 09:00"
+    assert rule("20260131T090000Z", "FREQ=MONTHLY;BYMONTHDAY=-1", "2026-02-01", "2026-04-01")? == "0228 09:00, 0331 09:00"
+    assert rule("20240229T090000Z", "FREQ=YEARLY", "2025-01-01", "2029-01-01")? == "0229 09:00"
+    assert rule("20201126T090000Z", "FREQ=YEARLY;BYMONTH=11;BYDAY=4TH", "2026-01-01", "2027-01-01")? == "1126 09:00"
+    for bad in ["FREQ=HOURLY", "FREQ=DAILY;INTERVAL=0", "FREQ=YEARLY;BYWEEKNO=20", "BYDAY=MO", "FREQ=WEEKLY;BYDAY=2MO", "FREQ=DAILY;COUNT=x"] {
+        assert rule("20261201T090000Z", bad, "2026-12-01", "2027-01-01")? == "skipped"
+    }
+}
+
+test "days left out, moved and called off" {
+    let c = read_days(cal("BEGIN:VEVENT\nUID:s\nSEQUENCE:1\nSUMMARY:Old\nDTSTART:20261228T090000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:s\nSEQUENCE:2\nSUMMARY:Sync\nDTSTART:20261228T090000Z\nDURATION:PT30M\nRRULE:FREQ=DAILY\nEXDATE:20261229T090000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:s\nSUMMARY:Sync moved\nRECURRENCE-ID:20261230T090000Z\nDTSTART:20261230T110000Z\nDURATION:PT30M\nEND:VEVENT\nBEGIN:VEVENT\nUID:s\nSTATUS:CANCELLED\nRECURRENCE-ID:20261231T090000Z\nDTSTART:20261231T090000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:t\nSTATUS:CANCELLED\nDTSTART:20261228T100000Z\nEND:VEVENT"), "2026-12-28", "2027-01-02")?
+    assert starts(c) == "1228 09:00, 1230 11:00, 0101 09:00"
+    assert c.events[1].title == "Sync moved" && c.events[0].title == "Sync"
+}
+
+test "whole days and events that began before" {
+    let day = read_days(one("DTSTART;VALUE=DATE:20261228\r\nDTEND;VALUE=DATE:20261230"), "2026-12-29", "2026-12-30")?
+    assert day.events.len() == 1 && day.events[0].all_day
+    let gone = read_days(one("DTSTART;VALUE=DATE:20261228"), "2026-12-29", "2026-12-30")?
+    assert gone.events.is_empty()
+    let late = read_days(one("DTSTART:20261228T230000Z\r\nDTEND:20261229T010000Z\r\nRRULE:FREQ=DAILY"), "2026-12-29", "2026-12-30")?
+    assert starts(late) == "1228 23:00, 1229 23:00"
+}
+
+test "the same event keeps its ID, and each day has its own" {
+    let text = one("DTSTART:20261228T090000Z\r\nRRULE:FREQ=DAILY")
+    let a = read_days(text, "2026-12-28", "2026-12-30")?
+    let b = read_days(text, "2026-12-29", "2026-12-31")?
+    assert a.events[1].id == b.events[0].id && a.events[0].id != a.events[1].id
+    assert !a.events[0].id.contains("example")
+}
+
+test "not a calendar" {
+    let got = try { let _ = read_days("<html>Sign in</html>", "2026-12-28", "2026-12-30")?; false } catch { IcsError.NotCalendar => true, _ => false }
+    assert got
+}
+
+test "broken files never crash" {
+    let whole = one("DTSTART;TZID=America/New_York:20260105T090000\r\nDTEND:20260105T150000Z\r\nRRULE:FREQ=MONTHLY;BYDAY=-1FR;COUNT=9\r\nEXDATE:20260227T140000Z\r\nATTENDEE;CN=\"A\":mailto:a@example.com")
+    let bits = ["\n", ":", ";", "=", ",", "\"", "9999", "-", "0", "é", "🧠", "BEGIN:VEVENT\n", "END:VEVENT\n", "RRULE:FREQ=DAILY;COUNT=99999999\n", "DTSTART:00010101T000000\n", "DTSTART:99991231T235959Z\n", "DURATION:P9999W\n", "RRULE:FREQ=YEARLY;INTERVAL=1000\n", "TZOFFSETTO:+9999\n", "T", "Z", "\\"]
+    let rng = std.rand.seeded(11)
+    let read: u64 = 0
+    for _ in 0..3_000 {
+        let raw: Vec<u8> = []
+        let all = std.bytes.of_str(whole)
+        for b in all.view_of() {
+            let roll = rng.below(400)
+            if roll == 0 { continue }
+            if roll == 1 { for x in std.bytes.of_str(bits[rng.below(bits.len())]).view_of() { raw.push(x) } }
+            if roll == 2 { raw.push(rng.below(256).to_u8()) } else { raw.push(b) }
+        }
+        try { let c = read_ics(raw.view_of(), utc_ms("2026-01-01", 0, 0)?, utc_ms("2026-12-31", 0, 0)?, Zone.fixed(3600), "a")?; read += c.events.len() } catch { _ => {} }
+    }
+    assert read > 1000
+}

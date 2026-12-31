@@ -1,0 +1,153 @@
+/// The floating panel: the capture field, what was just saved, and the meetings that are left today.
+namespace blood_brain
+
+pub const PANEL_W: f32 = 620.0
+const PANEL_IN: f32 = 592.0
+
+pub fn panel_window(a: App, mut v: ui.View<Msg>) {
+    bind_keys(mut v, a, .Panel)
+    let back = if a.look.solid || a.look.contrast { ui.Gradient { from: ui.Color.from_rgb(0x251C25, 1.0), to: ui.Color.from_rgb(0x120D14, 1.0), vertical: true } }
+        else { ui.Gradient { from: ui.Color.from_rgb(0x3A1722, 0.80), to: ui.Color.from_rgb(0x120D14, 0.86), vertical: true } }
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 22.0, gradient: .Some(back), border_w: 1.0, border: .Some(light(if a.look.contrast { 0.6 } else { 0.18 })) }) }) { mut v =>
+        v.col("body", ui.Box { gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.all(14.0) }) }) { mut v =>
+            capture_card(mut v, a, PANEL_BOX, a.panel_box == PANEL_BOX)
+            ring_rows(mut v, a)
+            let just = a.just_saved()
+            if !just.is_empty() {
+                v.text("just", "Just saved", v.style(head()))
+                v.col("saved", ui.Box { gap: 1.0 }) { mut v =>
+                    for x in just {
+                        let short = x.clone()
+                        if !editing(a, .Panel, x.id) { short.clean_text = two_lines(x.clean_text) }
+                        item_row(mut v, a, short, RowKind { side: .Panel, due: false, time: true, room: PANEL_IN })
+                    }
+                }
+            }
+            meetings(mut v, a)
+            v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                cap(mut v, "esc", "Esc"); v.text("c", "Close", v.style(small()))
+                cap(mut v, "down", "↓"); v.text("p", "Pick an item", v.style(small()))
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                if a.sample { v.text("sample", "Sample data", v.style(ink(13.0, ui.FACE_MEDIUM, amber()))) }
+                chip(mut v, "open", "Open Blood Brain", rose(), .ShowMain)
+            }
+        }
+        toast_over(mut v, a, 44.0)
+        menu_over(mut v, a, true)
+    }
+}
+
+priv fn two_lines(text: str) -> str {
+    let all = text.split("\n")
+    if all.len() < 3 { return text.clone() }
+    "${all[0]}\n${all[1]}…"
+}
+
+priv fn meetings(mut v: ui.View<Msg>, a: App) {
+    if a.calendar_down() {
+        v.row("down", ui.Box { gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), bg: .Some(ui.Color.from_rgb(0x3B2A14, 1.0)) }) }) { mut v =>
+            v.text_box("t", "Calendar is not responding", .Fill, .Hug, v.style(ink(13.0, ui.FACE_REGULAR, paper())))
+            text_button(mut v, "fix", "Fix", "", false, .FixCalendar)
+        }
+    }
+    let g = a.agenda()
+    let after = g.later.clone()
+    match g.slot {
+        .Nothing => v.text("free", "Nothing else today", v.style(small()))
+        .Now(e) => {
+            let left = (e.end_at - a.now + 59_999) / 60_000
+            v.stack("now", ui.Box { h: .Fixed(66.0) }) { mut v =>
+                vessel(mut v, "now", (a.now - e.start_at).to_f32() / (e.end_at - e.start_at).to_f32(), true, a.liquid, PANEL_IN, 66.0)
+                v.row("words", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                    title_words(mut v, "Now", e.title)
+                    big_words(mut v, "$left", "min left", "", paper(), 13.0)
+                }
+                v.on_click(.Person("meeting/${e.id}"))
+            }
+            if !after.is_empty() {
+                let next = after[0].clone()
+                let _ = after.try_remove(0)
+                let near: brain.Near = if next.start_at - a.now <= 5 * 60_000 { .FiveMinutes } else if next.start_at - a.now <= 10 * 60_000 { .TenMinutes } else { .Later }
+                next_card(mut v, a, next, near)
+            }
+        }
+        .Next(e, near) => next_card(mut v, a, e, near)
+    }
+    if !g.also.is_empty() {
+        v.text("same", "At the same time", v.style(head()))
+        meeting_list(mut v, a, "also", g.also)
+    }
+    if !after.is_empty() {
+        v.text("later", "Later today", v.style(head()))
+        meeting_list(mut v, a, "rest", after)
+    }
+}
+
+priv fn meeting_list(mut v: ui.View<Msg>, a: App, key: str, list: Vec<brain.Event>) {
+    v.col(key, ui.Box { gap: 1.0 }) { mut v =>
+        for e in list {
+            v.row(e.id, ui.Box { gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(8.0, 4.0), hover_bg: .Some(light(0.10)) }) }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(hue(a.hue(e.id))) }) })
+                v.text_box("t", e.title, .Fill, .Hug, v.style(ink(14.0, ui.FACE_MEDIUM, paper())))
+                v.text("w", "${a.clock(e.start_at)} to ${a.clock(e.end_at)}", v.style(small()))
+            }
+            v.on_click(.Person("meeting/${e.id}"))
+        }
+    }
+}
+
+/// Slow enough not to nag. Off with Reduce Motion.
+const BEAT: motion.Token = motion.Token { enter: motion.Spring { duration: 0.9, bounce: 0.0 }, exit: motion.Spring { duration: 0.9, bounce: 0.0 } }
+
+priv fn next_card(mut v: ui.View<Msg>, a: App, e: brain.Event, near: brain.Near) {
+    let at = a.clock(e.start_at).split(" ")
+    let wait = e.start_at - a.now
+    let soon = near != brain.Near.Later
+    let tone = a.hue(e.id)
+    let ready = a.prep_for == e.id
+    let st = card(a.look, false)
+    if soon { st.bg = .Some(hue_dark(tone).with_alpha(0.45)); st.border = .Some(hue(tone).with_alpha(0.7)) }
+    v.stack("next", ui.Box { h: .Fixed(if soon { 82.0 } else { 74.0 }), style: v.style(st) }) { mut v =>
+        v.row("words", ui.Box { h: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+            title_words(mut v, "Next", e.title)
+            if soon { text_button(mut v, "ready", if ready { "Hide" } else { "Get ready" }, "", false, .Prepare(e.id.clone())) }
+            let beat = near == brain.Near.FiveMinutes
+            let bright = if beat && !a.look.calm { v.spring("beat", if wait / 1000 % 2 == 0 { 1.0 } else { 0.72 }, BEAT) } else { 1.0 }
+            big_words(mut v, at[0], at[1], if beat { "in ${brain.countdown(wait)}" } else { brain.until(wait) }, if soon { hue(tone).with_alpha(std.num.clamp(bright, 0.0, 1.0)) } else { paper() }, if soon { 17.0 } else { 13.0 })
+        }
+    }
+    if ready { prepare(mut v, a, e.id) }
+}
+
+/// Who is in the meeting, then what is open with them, then what is known.
+priv fn prepare(mut v: ui.View<Msg>, a: App, id: str) {
+    let .Some(m) = a.meeting(id) else { return }
+    v.col("prep", ui.Box { gap: 4.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+        let who: Vec<brain.Tag> = []
+        for p in m.people { who.push(brain.Tag { kind: .Person, slug: p.clone() }) }
+        if !who.is_empty() { tag_chips(mut v, a, who, PANEL_IN - 6.0) }
+        if a.prep.is_empty() { v.text("none", if who.is_empty() { "Nobody in this meeting is in your notes yet" } else { "Nothing saved about these people yet" }, v.style(small())) }
+        for x in a.prep {
+            let short = x.clone()
+            if !editing(a, .Panel, x.id) { short.clean_text = two_lines(x.clean_text) }
+            item_row(mut v, a, short, RowKind { side: .Panel, due: true, time: false, room: PANEL_IN - 6.0 })
+        }
+    }
+}
+
+priv fn title_words(mut v: ui.View<Msg>, label: str, title: str) {
+    v.col("l", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.text("a", label, v.style(ink(13.0, ui.FACE_REGULAR, ui.Color.from_rgb(0xE6D5D3, 1.0))))
+        v.text("b", title, v.style(ink(15.0, ui.FACE_SEMIBOLD, paper())))
+    }
+}
+
+priv fn big_words(mut v: ui.View<Msg>, big: str, unit: str, under: str, tone: ui.Color, size: f32) {
+    v.col("r", ui.Box { w: .Hug, gap: 0.0, align: .End }) { mut v =>
+        v.row("n", ui.Box { w: .Hug, gap: 5.0, align: .Baseline }) { mut v =>
+            v.text("big", big, v.style(ink(28.0, SERIF, paper())))
+            v.text("unit", unit, v.style(ink(13.0, ui.FACE_REGULAR, paper())))
+        }
+        if !under.is_empty() { v.text("u", under, v.style(ink(size, if size > 13.0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, tone))) }
+    }
+}

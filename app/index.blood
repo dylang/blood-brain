@@ -1,0 +1,108 @@
+/// Full-text search. It holds nothing the log does not, so on any doubt it is thrown away and rebuilt.
+namespace blood_brain
+
+const SCHEMA: str = "CREATE TABLE meta(mark TEXT NOT NULL); CREATE TABLE items(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE); CREATE VIRTUAL TABLE items_fts USING fts5(text)"
+const FIND: str = "SELECT i.id FROM items_fts f JOIN items i ON i.n = f.rowid WHERE items_fts MATCH ?1 ORDER BY bm25(items_fts), i.n DESC LIMIT ?2"
+
+priv fn index_path(dir: str) -> str { "$dir/.index/brain.sqlite" }
+
+/// Which entries the index holds.
+priv fn mark_of(s: brain.State) -> str { "1 ${s.last} ${s.count}" }
+
+fn Vault.update_index(mut v: Vault) -> bool needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    for id in v.items.items_view() { ids.push(id.clone()) }
+    let ok = try { change_index(v.dir, v.state, v.indexed, ids)?; true } catch { _ => false }
+    if !ok { ok = try { rebuild_index(v.dir, v.state)?; true } catch { _ => false } }
+    if ok { v.indexed = mark_of(v.state); v.items = Set.new() } else { v.indexed = "" }
+    ok
+}
+
+@derive(Copy)
+priv struct Stale {}
+
+/// `was` is the mark this app last wrote. It is empty right after launch, when only an exact match will do.
+priv fn change_index(dir: str, s: brain.State, was: str, ids: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, Stale } {
+    if !std.sys.Fs.exists(index_path(dir))? { fail Stale {} }
+    let db = bsqlite.Database.open_rw(index_path(dir))?
+    defer bsqlite.Database.close(move db)
+    let found = one_text(mut db, "SELECT mark FROM meta", [])? ?? fail Stale {}
+    if found == mark_of(s) { return }
+    if was.is_empty() || found != was { fail Stale {} }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    for id in ids {
+        let .Some(x) = s.items.lookup(id) else { continue }
+        put(mut db, x)?
+    }
+    let _ = db.exec_params("UPDATE meta SET mark = ?1", [bsqlite.OwnedVal.text(mark_of(s))])?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn rebuild_index(dir: str, s: brain.State) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("$dir/.index")?
+    for end in ["", "-wal", "-shm", "-journal"] {
+        let path = "${index_path(dir)}$end"
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+    let db = bsqlite.Database.open_rw(index_path(dir))?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let _ = db.exec(SCHEMA)?
+    let n: i64 = 0
+    for x in s.items.values_view() {
+        n += 1
+        add_row(mut db, n, x)?
+    }
+    let _ = db.exec_params("INSERT INTO meta(mark) VALUES(?1)", [bsqlite.OwnedVal.text(mark_of(s))])?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn add_row(mut db: bsqlite.Database, n: i64, x: brain.Item) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO items(n, id) VALUES(?1, ?2)", [.Int(n), bsqlite.OwnedVal.text(x.id)])?
+    // Archived items keep their row, so they can come back, but are not found.
+    if x.status == brain.Status.Archived { return }
+    let _ = db.exec_params("INSERT INTO items_fts(rowid, text) VALUES(?1, ?2)", [.Int(n), bsqlite.OwnedVal.text(brain.fold(x.clean_text))])?
+}
+
+priv fn put(mut db: bsqlite.Database, x: brain.Item) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let old = one_int(mut db, "SELECT n FROM items WHERE id = ?1", [bsqlite.OwnedVal.text(x.id)])?
+    if old is .Some(n) {
+        let _ = db.exec_params("DELETE FROM items_fts WHERE rowid = ?1", [.Int(n)])?
+        let _ = db.exec_params("DELETE FROM items WHERE n = ?1", [.Int(n)])?
+        return add_row(mut db, n, x)?
+    }
+    add_row(mut db, 1 + (one_int(mut db, "SELECT max(n) FROM items", [])? ?? 0), x)?
+}
+
+priv fn one_int(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params.view_of())?
+    let .Some(v) = rows.cell(0, 0) else { return .None }
+    v.as_i64()
+}
+
+priv fn one_text(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params.view_of())?
+    let .Some(v) = rows.cell(0, 0) else { return .None }
+    let .Some(t) = v.as_str() else { return .None }
+    .Some(t.clone())
+}
+
+/// Items with every word typed, best match first. The start of a word is enough.
+pub fn Vault.search(v: Vault, q: str, limit: u64) -> Vec<brain.Item> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let terms: Vec<str> = []
+    // Words hold only letters and digits, so they cannot act as search commands.
+    for w in brain.words(q) { terms.push("\"$w\"*") }
+    let out: Vec<brain.Item> = []
+    if terms.is_empty() { return out }
+    let db = bsqlite.Database.open(index_path(v.dir))?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(std.text.join(terms, " ")), .Int(limit.to_i64())]
+    let rows = db.query_params(FIND, params.view_of())?
+    for i in 0..rows.len() {
+        let .Some(cell) = rows.cell(i, 0) else { continue }
+        let .Some(id) = cell.as_str() else { continue }
+        if v.state.items.lookup(id) is .Some(x) { out.push(x) }
+    }
+    out
+}

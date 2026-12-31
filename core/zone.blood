@@ -1,0 +1,71 @@
+/// Local time without a clock or a time zone file. The app fills in the offsets.
+namespace brain
+
+@derive(Copy, Eq)
+pub struct Shift { pub from_secs: i64, pub offset: i64 }
+
+/// The offset in force from each moment on, oldest first.
+@derive(Eq)
+pub struct Zone { pub changes: Vec<Shift> }
+
+pub fn Zone.fixed(offset: i64) -> Zone { Zone { changes: [Shift { from_secs: std.i64.MIN, offset }] } }
+
+priv fn offset_at(z: Zone, secs: i64) -> i64 {
+    let found: i64 = 0
+    let lo: u64 = 0
+    let hi = z.changes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if z.changes[mid].from_secs <= secs { found = z.changes[mid].offset; lo = mid + 1 } else { hi = mid }
+    }
+    found
+}
+
+pub fn Zone.local(z: Zone, ms: i64) -> std.time.DateTime {
+    let secs = floor_div(ms, 1000)
+    std.time.utc(std.time.Timestamp { ns: (ms + offset_at(z, secs) * 1000) * 1_000_000 })
+}
+
+/// A time that happens twice means the first one. A time the clocks skip moves forward by the gap.
+pub fn Zone.ms(z: Zone, t: std.time.DateTime) -> i64 {
+    let wall = std.time.days_from_civil(t.date) * 86_400 + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64()
+    let before = offset_at(z, wall - 86_400)
+    let after = offset_at(z, wall + 86_400)
+    let secs = wall - before
+    if offset_at(z, secs) != before && offset_at(z, wall - after) == after { secs = wall - after }
+    secs * 1000 + (t.time.nano / 1_000_000).to_i64()
+}
+
+pub fn Zone.day(z: Zone, ms: i64) -> str { std.time.format_date(z.local(ms).date) }
+
+pub fn at_time(d: std.time.Date, h: u64, m: u64) -> std.time.DateTime {
+    std.time.DateTime { date: d, time: std.time.TimeOfDay { hour: std.time.Hour(h.to_u8()), minute: std.time.Minute(m.to_u8()), second: std.time.Second(0), nano: std.time.Nano(0) } }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// `3:00 PM`
+pub fn clock_text(t: std.time.TimeOfDay) -> str {
+    let h = t.hour.to_u64()
+    let m = t.minute.to_u64()
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    "$h12:${two(m)} ${if h < 12 { "AM" } else { "PM" }}"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `Monday, December 28, 2026`
+pub fn day_text(day: str) -> str {
+    let d = std.time.parse_date(day) ?? return day.clone()
+    "${std.time.weekday_long(std.time.weekday(d))}, ${std.time.month_long(d.month)} ${d.day.to_u64()}, ${d.year}"
+}
+
+/// Whole days from `a` to `b`, or 0 if either is not a date.
+pub fn days_between(a: str, b: str) -> i64 {
+    let x = std.time.parse_date(a) ?? return 0
+    let y = std.time.parse_date(b) ?? return 0
+    std.time.days_from_civil(y) - std.time.days_from_civil(x)
+}

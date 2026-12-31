@@ -1,0 +1,310 @@
+/// The Markdown files, and reading back what a person changed in one of them.
+/// If an edit is not clear, nothing is guessed: the app keeps the file and asks.
+namespace brain
+
+@derive(Eq, Hash)
+pub enum Page { Today, Day(str), Meeting(str), Entity(str) }
+
+/// The path inside the vault. None if the page is about something unknown.
+pub fn State.path(s: State, p: Page) -> Option<str> {
+    match p {
+        .Today => .Some("today.md"),
+        .Day(d) => if is_day(d) { .Some("items/${d[0..7]}/$d.md") } else { .None },
+        .Entity(key) => {
+            let .Some(e) = s.entities.lookup(key) else { return .None }
+            .Some("entities/${if e.kind == TagKind.Person { "people" } else { "projects" }}/${safe_name(e.slug)}.md")
+        },
+        .Meeting(id) => {
+            let .Some(name) = s.meeting_files.lookup(id) else { return .None }
+            .Some("meetings/$name.md")
+        },
+    }
+}
+
+priv fn is_day(d: str) -> bool {
+    let t = std.time.parse_date(d) ?? return false
+    std.time.format_date(t) == d
+}
+
+/// The file name a meeting gets when it is first seen. It stays when the title changes, so no old copy is left behind.
+priv fn new_meeting_file(s: State, m: Meeting) -> str {
+    let name = "${safe_name(m.day)}-${safe_name(slug_of(m.title))}"
+    let out = name.clone()
+    let n: u64 = 1
+    let taken: Set<str> = Set.new()
+    for f in s.meeting_files.values_view() { let _ = taken.insert(f.clone()) }
+    while taken.contains(out) { n += 1; out = "$name-$n" }
+    out
+}
+
+/// Only letters, digits, dashes and underscores reach a path, so a title can never point outside the vault.
+priv fn safe_name(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        std.text.push_scalar(mut out, if is_word_char(c) || c == '_' { c } else { '-' })
+    }
+    if out.is_empty() { return "untitled" }
+    if out.len() <= 80 { return out }
+    "${out[0..out.floor_char_boundary(80)]}-${checksum(s)}"
+}
+
+/// Every page that shows what an entry touched.
+pub fn State.pages_for(s: State, t: Touched) -> Vec<Page> {
+    let out: Vec<Page> = [.Today]
+    match t {
+        .Nothing => {},
+        .Entity(key) => out.push(.Entity(key.clone())),
+        .Meeting(id) => out.push(.Meeting(id.clone())),
+        .Items(ids) => {
+            for id in ids {
+                let .Some(x) = s.items.lookup(id) else { continue }
+                add_page(mut out, .Day(x.created_day.clone()))
+                if x.meeting_id is .Some(m) { add_page(mut out, .Meeting(m.clone())) }
+                for tag in x.tags { if tag.kind != TagKind.Meeting { add_page(mut out, .Entity(entity_key(tag))) } }
+            }
+        },
+    }
+    out
+}
+
+pub fn State.all_pages(s: State) -> Vec<Page> {
+    let out: Vec<Page> = [.Today]
+    let days: Set<str> = Set.new()
+    for x in s.items.values_view() { let _ = days.insert(x.created_day.clone()) }
+    for d in days.items() { out.push(.Day(d.clone())) }
+    for m in s.meetings.keys_view() { out.push(.Meeting(m.clone())) }
+    for e in s.entities.keys_view() { out.push(.Entity(e.clone())) }
+    out
+}
+
+priv fn add_page(mut out: Vec<Page>, move p: Page) { if !out.contains(p) { out.push(p) } }
+
+/// The page as text, without its stamp. It depends only on the state and the time zone.
+pub fn State.render(s: State, zone: Zone, p: Page) -> str {
+    let out = ""
+    match p {
+        .Today => {
+            out.push("# Today: ${day_text(s.rolled_to)}\n\n")
+            for x in s.on_today(s.rolled_to) { push_item(mut out, x, details(x, s.rolled_to, zone, true)) }
+        },
+        .Day(d) => {
+            out.push("# ${day_text(d)}\n")
+            push_kinds(mut out, s.pick { x => x.created_day == d }, zone)
+        },
+        .Meeting(id) => {
+            let .Some(m) = s.meetings.lookup(id) else { return "" }
+            out.push("# ${one_line(m.title)}\n\n${day_text(m.day)}, ${clock_text(zone.local(m.start_at).time)} to ${clock_text(zone.local(m.end_at).time)}\n")
+            if !m.people.is_empty() { out.push("\nPeople: ${one_line(std.text.join(m.people, ", "))}\n") }
+            push_kinds(mut out, s.pick { x => x.meeting_id == Option.Some(id.clone()) }, zone)
+        },
+        .Entity(key) => {
+            let .Some(e) = s.entities.lookup(key) else { return "" }
+            let tag = Tag { kind: e.kind, slug: e.slug.clone() }
+            out.push("# ${one_line(e.name)}\n")
+            if !e.role.is_empty() { out.push("\nRole: ${one_line(e.role)}\n") }
+            for d in e.details { out.push("\n${one_line(d.label)}: ${one_line(d.value)}\n") }
+            push_kinds(mut out, s.pick { x => x.tags.contains(tag) }, zone)
+        },
+    }
+    out
+}
+
+priv fn one_line(s: str) -> str { s.replace("\n", " ") }
+
+priv fn State.pick(s: State, want: Item -> bool) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for x in s.items.values_view() { if x.status != Status.Archived && want(x) { out.push(x.clone()) } }
+    out.sort_by { a, b => if a.created_at != b.created_at { a.created_at.cmp(b.created_at) } else { a.id.cmp(b.id) } }
+    out
+}
+
+priv fn push_kinds(mut out: str, items: Vec<Item>, zone: Zone) {
+    for want in [Kind.Action, .Fact, .Note] {
+        let first = true
+        for x in items {
+            if x.kind != want { continue }
+            if first {
+                out.push(match want { .Action => "\n## Actions\n\n", .Fact => "\n## Facts\n\n", .Note => "\n## Notes\n\n" })
+                first = false
+            }
+            push_item(mut out, x, details(x, x.created_day, zone, false))
+        }
+    }
+}
+
+const MARK: str = " <!-- id:"
+
+priv fn push_item(mut out: str, x: Item, extra: str) {
+    out.push(if x.kind != Kind.Action { "- " } else if x.status == Status.Done { "- [x] " } else { "- [ ] " })
+    let first = true
+    for line in x.clean_text.split("\n") {
+        if first { out.push("$line$extra$MARK${x.id} -->\n"); first = false }
+        else if line.is_empty() { out.push("\n") }
+        else { out.push("  $line\n") }
+    }
+}
+
+/// `Jan 4, 3:00 PM`. Leaves out the day if it is `day`, and the time if none was given.
+pub fn due_text(at: i64, has_time: bool, day: str, zone: Zone) -> str {
+    let t = zone.local(at)
+    let parts: Vec<str> = []
+    if zone.day(at) != day {
+        parts.push("${std.time.month_long(t.date.month)[0..3]} ${t.date.day.to_u64()}${if day.starts_with("${t.date.year}-") { "" } else { ", ${t.date.year}" }}")
+    }
+    if has_time { parts.push(clock_text(t.time)) }
+    std.text.join(parts, ", ")
+}
+
+/// ` _(12:00 PM, carried 2 days)_`, or nothing.
+priv fn details(x: Item, day: str, zone: Zone, carried: bool) -> str {
+    let parts: Vec<str> = []
+    if x.due_at is .Some(at) {
+        let text = due_text(at, x.due_has_time, day, zone)
+        if !text.is_empty() { parts.push(text) }
+    }
+    if carried && x.rolled_days > 0 { parts.push("carried ${x.rolled_days} ${if x.rolled_days == 1 { "day" } else { "days" }}") }
+    if parts.is_empty() { "" } else { " _(${std.text.join(parts, ", ")})_" }
+}
+
+const STAMP: str = "<!-- brain v1 "
+/// A page from before the first log entry.
+const NO_CLOCK: str = "none"
+
+/// The file as written: the page, then a line that says which log entry it came from and what it looked like.
+pub fn stamped(body: str, clock: str) -> str { "${body}\n$STAMP${if clock.is_empty() { NO_CLOCK } else { clock }} ${checksum(body)} -->\n" }
+
+priv fn checksum(body: str) -> u64 {
+    let s: str = std.text.trim_end(body)
+    std.hash.crc32(std.bytes.of_str(s).view_of()).to_u64()
+}
+
+@derive(Eq)
+pub enum FileState {
+    /// Nobody changed it since the app wrote it.
+    Untouched
+    /// Someone did. `clock` is the last log entry it knew about.
+    Edited { body: str, clock: str, sum: u64 }
+    NoStamp
+}
+
+/// The page without its stamp, and the stamp.
+priv fn split_stamp(file: str) -> (str, str) {
+    let body = ""
+    let stamp = ""
+    for line in file.replace("\r\n", "\n").split("\n") {
+        if line.starts_with(STAMP) && stamp.is_empty() { stamp = line.clone() } else { body.push(line); body.push("\n") }
+    }
+    (body, stamp)
+}
+
+/// Is this exactly the page `body`, as the app would write it?
+pub fn is_page(file: str, body: str) -> bool { std.text.trim_end(split_stamp(file).0) == std.text.trim_end(body) }
+
+pub fn read_stamp(file: str) -> FileState {
+    let (body, stamp) = split_stamp(file)
+    let parts = stamp.split(" ")
+    if parts.len() != 6 || !(is_clock(parts[3]) || parts[3] == NO_CLOCK) { return .NoStamp }
+    let sum = std.num.parse_u64(parts[4]) ?? return .NoStamp
+    if checksum(body) == sum { .Untouched } else { .Edited { body, clock: if parts[3] == NO_CLOCK { "" } else { parts[3].clone() }, sum } }
+}
+
+@derive(Eq)
+pub enum Edit {
+    Done { id: str, done: bool }
+    Text { id: str, text: str }
+    /// A line removed from `today.md`. The item stays.
+    OffToday(str)
+    New { text: str, action: bool, done: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unclear { NoStamp, OldCopyDiffers, LostId, SameIdTwice, UnknownId, LineRemoved, BoxChanged, DetailsChanged, OtherTextChanged, NotAllowed, Held }
+
+struct Row { id: str, boxed: bool, done: bool, text: str }
+struct Rows { rows: Vec<Row>, rest: Vec<str> }
+
+priv fn read_rows(body: str) -> Rows {
+    let out = Rows { rows: [], rest: [] }
+    let blanks: u64 = 0
+    let in_item = false
+    for line in body.split("\n") {
+        if trimmed(line).is_empty() { blanks += 1; continue }
+        if line.starts_with("- ") {
+            out.rows.push(read_row(line))
+            in_item = true
+        } else if in_item && line.starts_with("  ") {
+            let last = out.rows.len() - 1
+            for _ in 0..=blanks { out.rows[last].text.push("\n") }
+            out.rows[last].text.push(line[2..line.len()])
+        } else {
+            out.rest.push(line.clone())
+            in_item = false
+        }
+        blanks = 0
+    }
+    out
+}
+
+priv fn read_row(line: str) -> Row {
+    let boxed = line.starts_with("- [ ] ") || line.starts_with("- [x] ") || line.starts_with("- [X] ")
+    let from: u64 = if boxed { 6 } else { 2 }
+    let text = std.text.trim_end(line[from..line.len()])
+    let id = ""
+    if text.ends_with(" -->") {
+        let at = std.text.rfind(text, MARK) ?? text.len()
+        if at < text.len() {
+            id = text[at + MARK.len()..text.len() - 4].clone()
+            text = text[0..at].clone()
+        }
+    }
+    Row { id, boxed, done: boxed && !line.starts_with("- [ ]"), text }
+}
+
+/// What a person changed. `old` is the state at the log entry named in the stamp, so newer changes in the app
+/// are not mistaken for edits. The order of lines is not read.
+pub fn read_edits(old: State, zone: Zone, page: Page, body: str, sum: u64) -> Result<Vec<Edit>, Unclear> {
+    if page is .Entity(_) { return .Err(.NotAllowed) }
+    let written = old.render(zone, page)
+    if checksum(written) != sum { return .Err(.OldCopyDiffers) }
+    let before = read_rows(written)
+    let after = read_rows(body)
+    if before.rest != after.rest { return .Err(.OtherTextChanged) }
+
+    let out: Vec<Edit> = []
+    let seen: Set<str> = Set.new()
+    let added: Vec<Edit> = []
+    for r in after.rows {
+        if r.id.is_empty() {
+            if !trimmed(r.text).is_empty() { added.push(.New { text: trimmed(r.text), action: r.boxed, done: r.done }) }
+            continue
+        }
+        if !seen.insert(r.id.clone()) { return .Err(.SameIdTwice) }
+        let was: Option<Row> = .None
+        for b in before.rows { if b.id == r.id { was = .Some(Row { id: b.id.clone(), boxed: b.boxed, done: b.done, text: b.text.clone() }) } }
+        let .Some(b) = was else { return .Err(.UnknownId) }
+        let .Some(item) = old.items.lookup(r.id) else { return .Err(.UnknownId) }
+        if b.boxed != r.boxed { return .Err(.BoxChanged) }
+        if b.done != r.done { out.push(.Done { id: r.id.clone(), done: r.done }) }
+        if b.text == r.text { continue }
+        let extra = if page is .Today { details(item, old.rolled_to, zone, true) } else { details(item, item.created_day, zone, false) }
+        let text = drop_details(r.text, extra) ?? return .Err(.DetailsChanged)
+        if text.is_empty() { return .Err(.LineRemoved) }
+        out.push(.Text { id: r.id.clone(), text })
+    }
+    for b in before.rows {
+        if seen.contains(b.id) { continue }
+        // A line without its marker may be this one. Guessing would lose its history or make a copy.
+        if !added.is_empty() { return .Err(.LostId) }
+        if page is .Today { out.push(.OffToday(b.id.clone())) } else { return .Err(.LineRemoved) }
+    }
+    for a in move added { out.push(a) }
+    .Ok(out)
+}
+
+/// The details end the first line. None if they were changed.
+priv fn drop_details(text: str, extra: str) -> Option<str> {
+    let end = std.text.find(text, "\n") ?? text.len()
+    let first = text[0..end]
+    if !first.ends_with(extra) { return .None }
+    .Some(trimmed("${first[0..first.len() - extra.len()]}${text[end..text.len()]}"))
+}

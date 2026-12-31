@@ -1,0 +1,120 @@
+namespace brain
+
+fn person(slug: str, name: str, role: str, details: Vec<Detail>) -> Entity {
+    Entity { slug: slug.clone(), kind: .Person, name: name.clone(), role: role.clone(), details: details.clone() }
+}
+
+fn people() -> Vec<Entity> {
+    [
+        person("ines-halloran", "Ines Halloran", "Product designer", [Detail { label: "Project", value: "Nexus" }]),
+        person("kofi-brandt", "Kofi Brandt", "Engineering manager", [Detail { label: "Team", value: "Nexus core" }]),
+        person("maya-lindqvist", "Maya Lindqvist", "IT support lead", []),
+        person("jose-ruiz", "José Ruiz", "Ops", []),
+    ]
+}
+
+fn names(q: str) -> str {
+    let out: Vec<str> = []
+    let hits = find_entities(q, people(), one_note())
+    for h in hits { out.push(h.entity.name.clone()) }
+    std.text.join(out, ", ")
+}
+
+fn one_note() -> Map<str, Vec<Note>> { let m: Map<str, Vec<Note>> = Map.new(); m.insert("person/maya-lindqvist", [note_of("a", "Nexus access steps")]); m }
+
+test "people search: every word must match, in any order, accents aside" {
+    assert names("nexus") == "Ines Halloran, Kofi Brandt, Maya Lindqvist"
+    assert names("nexus designer") == "Ines Halloran" && names("Designer  NEXUS") == "Ines Halloran"
+    assert names("nexus zebra") == "" && names("jose") == "José Ruiz"
+    assert find_entities("", people(), Map.new()).len() == 4
+    let hits = find_entities("nexus", people(), one_note())
+    assert !hits[0].lines[0].note && hits[2].lines[0].note
+}
+
+test "evidence: a named tag beats a name, which beats a word, and never more than 12" {
+    let items: Vec<Item> = []
+    for i in 0..20 { items.push(item("w$i", "budget line $i")) }
+    let named = item("named", "Out on Friday")
+    named.tags = [Tag { kind: .Person, slug: "maya-lindqvist" }]
+    items.push(named)
+    let gone = item("gone", "budget budget")
+    gone.status = .Archived
+    items.push(gone)
+    let found = evidence("What did Maya say about the budget?", items, people())
+    assert found.len() == 12 && found[0].id == "named"
+    for x in found { assert x.id != "gone" }
+    assert evidence("who is it?", items, people()).is_empty()
+}
+
+fn links(t: str) -> str {
+    let out: Vec<str> = []
+    let all = ""
+    for s in spans(t) { all.push(s.text); if s.url is .Some(u) { out.push(u.clone()) } }
+    assert all == t
+    std.text.join(out, " ")
+}
+
+test "links are found, and only web links" {
+    assert links("See https://example.com/a. Then") == "https://example.com/a"
+    assert links("(https://example.com/a_(b))") == "https://example.com/a_(b)"
+    assert links("one\nwww.example.com/x\ntwo") == "https://www.example.com/x"
+    assert links("javascript:alert(1) file:///etc sam@www.example.com") == ""
+    assert links("é https://example.com/é “www.example.com/y” 🧠") != ""
+}
+
+test "the typed part is marked" {
+    let on: Vec<str> = []
+    for m in marks("Product designer, José", "design jos") { if m.on { on.push(m.text.clone()) } }
+    assert std.text.join(on, "|") == "design|Jos"
+}
+
+test "copy gives Markdown and HTML, and text cannot become markup" {
+    assert copy_text("One\nhttps://example.com").md == "One\nhttps://example.com"
+    assert copy_text("<b>\nhttps://example.com").html == "<p>&lt;b&gt;<br><a href=\"https://example.com\">https://example.com</a></p>"
+    assert !copy_text("https://example.com/\"onclick=x").html.contains("\"onclick")
+    assert copy_blocks("T", "", [Block { title: "Facts", lines: ["a\nb"] }, Block { title: "Empty", lines: [] }]).md == "**T**\n\n**Facts**\n- a\n  b"
+}
+
+fn event(id: str, from: i64, to: i64) -> Event {
+    Event { id: id.clone(), title: id.clone(), start_at: NOW + from * 60_000, end_at: NOW + to * 60_000 }
+}
+
+test "the panel shows the right meeting" {
+    let zone = sample_zone()
+    let day_off = event("off", -600, 600)
+    day_off.all_day = true
+    let no = event("no", -5, 30)
+    no.reply = .Declined
+    let big = event("big", -5, 30)
+    big.people = 9
+    let small = event("small", -5, 30)
+    small.people = 2
+    let maybe = event("maybe", -5, 30)
+    maybe.reply = .Tentative
+    let a = agenda([event("late", 200, 230), day_off, no, big, small.clone(), maybe, event("tomorrow", 1440, 1450), event("over", -60, 0)], NOW, zone)
+    assert a.slot == Slot.Now(small) && a.also.len() == 2 && a.later.len() == 1
+    assert a.link() == Option.Some("small")
+
+    let near: Vec<(i64, Near)> = [(11, .Later), (10, .TenMinutes), (6, .TenMinutes), (5, .FiveMinutes)]
+    for n in near {
+        let e = event("e", n.0, 60)
+        let b = agenda([e.clone()], NOW, zone)
+        assert b.slot == Slot.Next(e, n.1) && (b.link() is .Some(_)) == (n.0 == 5)
+    }
+    assert agenda([], NOW, zone).slot == Slot.Nothing
+}
+
+test "time until a meeting" {
+    let m: i64 = 60_000
+    assert until(90 * m) == "in 1 hour 30 min" && until(60 * m) == "in 1 hour" && until(138 * m - 1) == "in 2 hours 18 min"
+    assert until(1) == "in 1 min" && until(0) == "now"
+    assert countdown(247_000) == "4:07" && countdown(1) == "0:01"
+}
+
+test "a long line is shown from just before the word that matched" {
+    assert excerpt("Short laptop note", "laptop") == "Short laptop note"
+    assert excerpt("one\n\ntwo laptops", "laptop") == "two laptops" && excerpt("\none\ntwo", "zebra") == "one"
+    let cut = excerpt("The finance team said on Monday that the new laptop is here", "laptop")
+    assert cut.starts_with("…") && cut.ends_with("the new laptop is here") && cut.len() < 40
+    assert excerpt("éééééééééééééééééééééééé漢 laptop", "laptop").ends_with("laptop")
+}

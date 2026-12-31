@@ -1,0 +1,119 @@
+/// Cuts the power before and after every write, with sectors landing in any order, then opens the vault again.
+namespace blood_brain
+
+priv fn long_text() -> str {
+    let out = "Kiln notes"
+    for i in 0..60 { out.push("\nline $i about glaze and temperature") }
+    out
+}
+
+priv fn as_io(e: VaultError) -> std.sys.IoError { std.sys.io(std.sys.IoKind.Invalid, "$e") }
+
+priv fn save_text(id: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let v = Vault.open("/v", "mac", zone())?
+        v.save([line(v, id, text, .None)], NOW)?
+    } catch { VaultError.NewerLog | VaultError.LogStuck | VaultError.Busy | VaultError.Held => fail as_io(.Busy), _ => ? }
+}
+
+priv fn text_after(v: Vault, id: str) -> str { if v.state.items.lookup(id) is .Some(x) { x.clean_text } else { "" } }
+
+layer SaveCut(): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+        save_text("a", "First")?
+    }
+    fn run() fails { std.sys.IoError } { save_text("b", long_text())? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        // Opening twice, and saving in between, must work after any cut.
+        try {
+            let v = Vault.open("/v", "mac", zone())?
+            let b = text_after(v, "b")
+            if text_after(v, "a") != "First" || !v.bad.is_empty() || (b != "" && b != long_text()) { return false }
+            v.save([line(v, "c", "Third", .None)], NOW)?
+            let w = Vault.open("/v", "mac", zone())?
+            w.bad.is_empty() && text_after(w, "c") == "Third" && text_after(w, "b") == b
+        } catch { _ => false }
+    }
+}
+
+test "a power cut during a save leaves the old notes whole and the new one whole or absent" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, SaveCut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline() && sweep.passed() && sweep.edges() >= 2
+}
+
+layer SettleCut(): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+        save_text("a", "Zanzibar today")?
+        try { let v = Vault.open("/v", "mac", zone())?; v.settle(NOW)? } catch { _ => fail as_io(.Busy) }
+        save_text("b", long_text())?
+    }
+    fn run() fails { std.sys.IoError } {
+        try { let v = Vault.open("/v", "mac", zone())?; v.settle(NOW)? } catch { _ => fail as_io(.Busy) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            let v = Vault.open("/v", "mac", zone())?
+            v.settle(NOW)?
+            let day = std.sys.Fs.read_text("/v/items/2026-12/2026-12-28.md")?
+            v.search_ok && v.conflicts.is_empty() && v.state.items.len() == 2 && v.search("zanz", 9)?.len() == 1
+                && v.search("glaze", 9)?.len() == 1 && day.contains("Zanzibar") && day.contains("line 59")
+        } catch { _ => false }
+    }
+}
+
+test "a power cut while the index and Markdown are written is repaired at the next launch" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, SettleCut } { std.sim.sim_fs_cut_sweep()? }
+    dbg(sweep.edges())
+    dbg(sweep.first_bad())
+    assert sweep.baseline() && sweep.passed() && sweep.edges() > 10
+}
+
+test "a confirmed save survives a power cut right after it" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        save_text("a", "First")?
+        save_text("b", long_text())?
+        std.sim.Disk.crash(seed)
+        let v = Vault.open("/v", "mac", zone())?
+        assert text_after(v, "a") == "First" && text_after(v, "b") == long_text() && v.bad.is_empty()
+    }
+}
+
+test "a full disk or a failed write is reported, and what was there stays" {
+    let failed: u64 = 0
+    for n in 0..16 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            // Write number `n` fails. Write 0 stands for a full disk.
+            if n > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 }) }
+            let ready = try { save_text("a", "First")?; true } catch { _ => false }
+            if !ready { continue }
+            let v = Vault.open("/v", "mac", zone())?
+            let before = std.sys.Fs.read_text("/v/oplog/mac-2026-12.jsonl")?
+            if n == 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: before.len() + 100 }) }
+            if try { v.save([line(v, "b", long_text(), .None)], NOW)?; true } catch { _ => false } { continue }
+            failed += 1
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert text_after(v, "b") == "" && std.sys.Fs.read_text("/v/oplog/mac-2026-12.jsonl")? == before
+            v.save([line(v, "c", "Third", .None)], NOW)?
+            assert text_after(Vault.open("/v", "mac", zone())?, "c") == "Third"
+        }
+    }
+    // The full disk, the write and the flush.
+    assert failed == 3
+}
+
+test "zeros in the middle of older saves are damage, not a cut-off save" {
+    provide { std.sys.MemFs } {
+        save_text("a", "First")?
+        let path = "/v/oplog/mac-2026-12.jsonl"
+        let v = Vault.open("/v", "mac", zone())?
+        v.save([line(v, "b", "Second", .None)], NOW + 1000)?
+        v.save([line(v, "c", "Third", .None)], NOW + 2000)?
+        let log = std.sys.Fs.read_text(path)?.replace("First", "Fi\0st")
+        std.sys.write_text(path, log)?
+        let w = Vault.open("/v", "mac", zone())?
+        assert w.bad.len() == 1 && w.bad[0].line == 1 && w.state.items.len() == 2 && w.set_aside.is_empty()
+        assert std.sys.Fs.read_text(path)? == log
+    }
+}

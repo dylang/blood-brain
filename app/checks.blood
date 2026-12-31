@@ -1,0 +1,184 @@
+/// Checks on a real disk with invented text: forced quits, and speed with many items.
+namespace blood_brain
+
+const WORDS: str = "budget deck review vendor kickoff roadmap latency invoice survey release notes design search index panel meeting owner launch draft pricing onboarding metrics quarterly rollout incident hiring legal contract prototype feedback"
+
+/// 300 days, 40 people and 10 projects, 400 meetings.
+priv fn invented(mut r: std.rand.Rng, n: u64, now: i64) -> brain.Item {
+    let words = WORDS.split(" ")
+    let text = "note$n"
+    for _ in 0..12 { text.push(" "); text.push(words[r.below(words.len())]) }
+    let at = now - (r.below(300) * 86_400_000).to_i64()
+    brain.Item {
+        id: brain.ulid(at, n, n), kind: if n % 3 == 0 { .Action } else { .Fact }, raw_text: text.clone(), clean_text: text
+        tags: [brain.Tag { kind: .Person, slug: "person-${r.below(40)}" }, brain.Tag { kind: .Project, slug: "project-${r.below(10)}" }]
+        meeting_id: if n % 4 == 0 { .Some("m${r.below(400)}") } else { .None }
+        created_at: at, created_day: brain.Zone.fixed(0).day(at)
+    }
+}
+
+pub fn check_speed(dir: str, count: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, VaultError, bsqlite.Error } {
+    if std.sys.Fs.exists(dir)? { std.sys.Stdio.eprintln("Give a folder that does not exist yet."); return 2 }
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let zone = brain.Zone.fixed(0)
+    let r = std.rand.seeded(7)
+    let v = Vault.open(dir, "mac", zone)?
+    v.roll(now)?
+    let first: Vec<brain.Change> = []
+    for i in 0..40 { first.push(.EntityUpsert(brain.Entity { slug: "person-$i", kind: .Person, name: "Person $i" })) }
+    for i in 0..10 { first.push(.EntityUpsert(brain.Entity { slug: "project-$i", kind: .Project, name: "Project $i" })) }
+    for i in 0..400 { first.push(.MeetingNotes(brain.Meeting { id: "m$i", title: "Meeting $i", day: zone.day(now), start_at: now, end_at: now + 1 })) }
+    for n in 0..count { first.push(.ItemUpsert(invented(mut r, n, now))) }
+    v.save(first, now)?
+
+    let t = std.perf.now_ns()
+    let w = Vault.open(dir, "mac", zone)?
+    let opened = std.perf.now_ns()
+    w.search_ok = w.update_index()
+    let indexed = std.perf.now_ns()
+    w.settle(now)?
+    let settled = std.perf.now_ns()
+    let x = Vault.open(dir, "mac", zone)?
+    x.settle(now)?
+    let again = std.perf.now_ns()
+
+    let saves: Vec<u64> = []
+    let after: Vec<u64> = []
+    let finds: Vec<u64> = []
+    for n in count..count + 100 {
+        let item = invented(mut r, n, now)
+        let a = std.perf.now_ns()
+        x.save([.ItemUpsert(item)], now)?
+        let b = std.perf.now_ns()
+        x.settle(now)?
+        let c = std.perf.now_ns()
+        let hits = x.search(if n % 2 == 0 { "budget vendor" } else { "quart" }, 12)?
+        finds.push(std.perf.now_ns() - c)
+        saves.push(b - a)
+        after.push(c - b)
+        if hits.is_empty() { std.sys.Stdio.eprintln("FAIL a search found nothing"); return 1 }
+    }
+    let rebuild = indexed - t
+    let ok = worst(mut saves) < 50_000_000 && worst(mut finds) < 50_000_000 && rebuild < 10_000_000_000 && x.search_ok
+    std.sys.Stdio.write_out("  read the log ${ms(opened - t)} ms, build the index ${ms(indexed - opened)} ms (limit for both 10000)\n  write all Markdown ${ms(settled - indexed)} ms, launch with nothing to do ${ms(again - settled)} ms\n")?
+    std.sys.Stdio.write_out("  slowest of 100: save ${ms(worst(mut saves))} ms (limit 50), search ${ms(worst(mut finds))} ms (limit 50), index and Markdown after a save ${ms(worst(mut after))} ms\n")?
+    std.sys.Stdio.write_out("${if ok { "PASS" } else { "FAIL" }} with $count items\n")?
+    if ok { 0 } else { 1 }
+}
+
+priv fn entry(now: i64, move change: brain.Change) -> brain.Entry { brain.Entry { hlc: "$now-0000-mac", change } }
+
+/// Types into the app with a full vault, off screen, and times each key from the text box to the finished layout.
+pub fn check_typing(count: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let r = std.rand.seeded(7)
+    let state = brain.State.new()
+    for i in 0..40 { let _ = state.apply(entry(now, .EntityUpsert(brain.Entity { slug: "person-$i", kind: .Person, name: "Person $i" }))) }
+    for i in 0..10 { let _ = state.apply(entry(now, .EntityUpsert(brain.Entity { slug: "project-$i", kind: .Project, name: "Project $i" }))) }
+    for i in 0..count { let _ = state.apply(entry(now, .ItemUpsert(invented(mut r, i, now)))) }
+    let a = App.new(brain.Zone.fixed(0), now)
+    a.act(.Told(.Ready { state, reviewed: a.zone.day(now), links: Links {}, blocked: ["Fabrikam", "Acme Corp"] }))
+    let times: Vec<u64> = []
+    let slow: u64 = 0
+    let w = ui.Scene.open<Msg>(2048, 1180.0, 780.0)
+    let line = "Ask @person-1 and @per about the #project-2 budget by 3pm tomorrow"
+    for tab in [Tab.Stream, Tab.Find] {
+        a.act(.Go(tab))
+        for i in 1..=line.len() {
+            let t = std.perf.now_ns()
+            a.act(.Heard { win: .Main, at: MAIN_BOX, all: [Heard { id: MAIN_BOX, text: line[0..i].clone(), caret: i, height: 20.0, focused: true }] })
+            w.invalidate()
+            let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, { a, mut v => main_window(a, mut v) })
+            times.push(std.perf.now_ns() - t)
+        }
+    }
+    // The same in Find, where every letter searches everything.
+    let find = "budget vendor review note1 person"
+    for i in 1..=find.len() {
+        let t = std.perf.now_ns()
+        a.act(.Heard { win: .Main, at: FILTER_BOX, all: [Heard { id: FILTER_BOX, text: find[0..i].clone(), caret: i, height: 18.0, focused: true }] })
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, { a, mut v => main_window(a, mut v) })
+        let took = std.perf.now_ns() - t
+        slow = std.num.max(slow, took)
+        times.push(took)
+    }
+    let t = std.perf.now_ns()
+    a.act(.Told(.News { ticket: 0, entries: [entry(now, .ItemUpsert(invented(mut r, count, now)))] }))
+    let taken = std.perf.now_ns() - t
+    times.sort()
+    let ok = times[times.len() - 1] < 16_000_000
+    std.sys.Stdio.write_out("  a key to finished layout: middle ${ms(times[times.len() / 2])} ms, slowest ${ms(times[times.len() - 1])} ms (limit 16), slowest in Find ${ms(slow)} ms. Lists after a save ${ms(taken)} ms\n")?
+    std.sys.Stdio.write_out("${if ok { "PASS" } else { "FAIL" }} typing with $count items\n")?
+    if ok { 0 } else { 1 }
+}
+
+priv fn worst(mut times: Vec<u64>) -> u64 { times.sort(); times[times.len() - 1] }
+priv fn ms(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10}" }
+
+/// Saves items and prints each number once it is on disk, until it is killed.
+priv fn write_until_killed(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, VaultError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let v = Vault.open(dir, "mac", brain.Zone.fixed(0))?
+    let n = v.state.items.len()
+    let r = std.rand.seeded(n)
+    v.settle(now)?
+    while true {
+        n += 1
+        let x = invented(mut r, n, now)
+        x.id = "$n"
+        x.today_date = .Some(v.state.today(v.zone.day(now)))
+        v.save([.ItemUpsert(x)], now)?
+        std.sys.Stdio.write_out("$n\n")?
+        v.settle(now)?
+    }
+}
+
+/// Kills a writer at a random moment, again and again. After each kill, everything confirmed must be there and searchable.
+pub fn check_kills(exe: str, dir: str, rounds: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, VaultError, bsqlite.Error } {
+    if exe == "writer" { write_until_killed(dir)?; return 0 }
+    if std.sys.Fs.exists(dir)? { std.sys.Stdio.eprintln("Give a folder that does not exist yet."); return 2 }
+    let r = std.rand.seeded(std.sys.Clock.wall().ns.to_u64())
+    let (total, extra): (u64, u64) = (0, 0)
+    for round in 1..=rounds {
+        let cmd = std.sys.command(exe)
+        for a in [dir.clone(), "check-kills", "writer", "0"] { std.sys.arg(mut cmd, a) }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: false })?
+        let seen = std.bytes.Bytes.new()
+        // One round in five is killed while it is still opening.
+        let want: u64 = if r.below(5) == 0 { 0 } else { 1 + r.below(5) }
+        let ended = false
+        while lines(seen) < want && !ended { ended = (child.read_stdout_some(mut seen) ?? 0) == 0 }
+        let until = std.perf.now_ns() + r.below(12_000_000)
+        while std.perf.now_ns() < until {}
+        loop { if (child.read_stdout_within(mut seen, 0) ?? 0) == 0 { break } }
+        child.abort()
+        if ended { std.sys.Stdio.eprintln("FAIL round $round: the writer stopped by itself"); return 1 }
+
+        let confirmed = last_number(seen)
+        let v = Vault.open(dir, "mac", brain.Zone.fixed(0))?
+        let have = v.state.items.len()
+        if have < total || have < confirmed || !v.bad.is_empty() { std.sys.Stdio.eprintln("FAIL round $round: $confirmed confirmed, $have in the log"); return 1 }
+        if confirmed > 0 && have > confirmed { extra += 1 }
+        total = have
+        v.settle(std.sys.Clock.wall().ns / 1_000_000)?
+        if !v.search_ok || !v.conflicts.is_empty() { std.sys.Stdio.eprintln("FAIL round $round: the index or a page was not repaired"); return 1 }
+        for n in [1u64, have / 2, have] {
+            if n > 0 && n <= have && v.search("note$n", 100)?.is_empty() { std.sys.Stdio.eprintln("FAIL round $round: item $n cannot be found"); return 1 }
+        }
+    }
+    std.sys.Stdio.write_out("PASS $rounds forced quits, $total items, none lost. In $extra rounds the last save was on disk but not yet confirmed.\n")?
+    0
+}
+
+priv fn lines(b: std.bytes.Bytes) -> u64 {
+    let n: u64 = 0
+    for c in b.view_of() { if c == 10 { n += 1 } }
+    n
+}
+
+/// The last complete line, as a number.
+priv fn last_number(b: std.bytes.Bytes) -> u64 {
+    let parts = (b.to_str() ?? "").split("\n")
+    if parts.len() < 2 { 0 } else { std.num.parse_u64(parts[parts.len() - 2]) ?? 0 }
+}

@@ -1,0 +1,60 @@
+/// Turns a captured line, or edits made in a Markdown file, into changes for the log.
+namespace brain
+
+/// The item a parsed line becomes.
+pub fn State.capture(s: State, id: str, p: Parsed, now: i64, zone: Zone, meeting_id: Option<str>) -> Item {
+    let day = s.today(zone.day(now))
+    let tags: Vec<Tag> = []
+    for t in p.tags { if !tags.contains(t.tag) { tags.push(t.tag.clone()) } }
+    Item {
+        id: id.clone(), kind: p.kind, raw_text: p.raw.clone(), clean_text: clean(p) { t => if s.entities.lookup(entity_key(t)) is .Some(e) { .Some(e.name.clone()) } else { .None } }
+        today_date: if p.must_today { .Some(day.clone()) } else { .None }
+        due_at: if p.due is .Some(d) { .Some(d.at) } else { .None }
+        due_has_time: if p.due is .Some(d) { d.has_time } else { false }
+        meeting_id: meeting_id.clone(), tags, sort_key: now, created_at: now, created_day: day
+    }
+}
+
+/// `clock` is the one in the file's stamp. The ID of a new line comes from it, the page and the text. So if the app stops
+/// before the file is rewritten, taking in the same file again adds nothing.
+pub fn State.changes_for(s: State, edits: Vec<Edit>, page: Page, now: i64, zone: Zone, clock: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let seen: Map<str, u64> = Map.new()
+    for e in edits {
+        match e {
+            .Done { id, done } => out.push(.ItemDone(SetDone { id: id.clone(), done, at: now })),
+            .OffToday(id) => out.push(.ItemToday(SetToday { id: id.clone() })),
+            .Text { id, text } => {
+                let .Some(x) = s.items.lookup(id) else { continue }
+                if x.clean_text == text { continue }
+                // It may have changed in the app since the file was written. The file wins and the other words are kept.
+                out.push(.TitleLost(LostTitle { id: id.clone(), text: x.clean_text.clone() }))
+                for t in parse_tags(text) { if !x.tags.contains(t.tag) { x.tags.push(t.tag.clone()) } }
+                x.clean_text = text.clone()
+                out.push(.ItemUpsert(x))
+            },
+            .New { text, action, done } => {
+                let forced: Option<Kind> = if action { .Some(.Action) } else { .None }
+                let nth = seen.lookup(text) ?? 0
+                seen.insert(text.clone(), nth + 1)
+                let key = std.bytes.of_str("$clock ${page_key(page)} $nth $text")
+                let id = ulid(clock_ms(clock), std.hash.xxh64(key.view_of(), 1), std.hash.xxh64(key.view_of(), 2))
+                if s.items.contains(id) { continue }
+                let x = s.capture(id, parse(text, now, zone, forced), now, zone, .None)
+                match page {
+                    .Today => x.today_date = .Some(s.today(zone.day(now))),
+                    .Day(d) => x.created_day = d.clone(),
+                    .Meeting(m) => x.meeting_id = .Some(m.clone()),
+                    .Entity(_) => {},
+                }
+                if done { x.status = .Done; x.done_at = .Some(now) }
+                out.push(.ItemUpsert(x))
+            },
+        }
+    }
+    out
+}
+
+priv fn page_key(p: Page) -> str {
+    match p { .Today => "today", .Day(d) => "day $d", .Meeting(m) => "meeting $m", .Entity(e) => "entity $e" }
+}

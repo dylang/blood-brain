@@ -1,0 +1,153 @@
+/// Keeps Today in step with one list in Reminders. `plan_sync` decides, the app saves the changes, and only then are the pushes sent.
+/// A push that never got an answer is sent again the next time, and the reminder is found by the item's ID, so nothing is made twice.
+namespace brain
+
+/// One reminder, as read. `id` is the item's ID from its notes, and is empty if it was added on the phone.
+@derive(Eq)
+pub struct Remote { pub key: str, pub id: str = "", pub fields: Fields, pub changed_at: i64 = 0 }
+
+@derive(Eq)
+pub enum Want { Put(Fields), Remove }
+
+/// `seen` is the reminder as it was read. If it is different by the time this is sent, the push is left for the next sync.
+@derive(Eq)
+pub struct Push { pub id: str, pub key: str = "", pub want: Want, pub seen: Option<Fields> = .None }
+
+@derive(Eq)
+pub struct SyncPlan {
+    pub changes: Vec<Change> = []
+    pub pushes: Vec<Push> = []
+    /// Items and reminders left as they are, because they may hold private content.
+    pub held: u64 = 0
+}
+
+/// `new_list` means the list is not the one from last time, so a missing reminder says nothing.
+pub fn State.plan_sync(s: State, found: Vec<Remote>, now: i64, zone: Zone, blocked: Vec<str>, new_list: bool) -> SyncPlan {
+    let out = SyncPlan {}
+    let day = s.today(zone.day(now))
+    let seen: Set<str> = Set.new()
+    let all = found.clone()
+    // If one item somehow has two reminders, the finished one counts.
+    all.sort_by { a, b => if a.fields.done != b.fields.done { if a.fields.done { .Less } else { .Greater } } else { a.key.cmp(b.key) } }
+    for r in all {
+        // The ID of an item from the phone comes from the reminder, so a stop halfway cannot bring it in twice.
+        let id = if r.id.is_empty() { "r-${r.key}" } else { r.id.clone() }
+        if !seen.insert(id.clone()) { continue }
+        let .Some(x) = s.items.lookup(id) else {
+            if r.id.is_empty() { s.bring_in(mut out, r, id, day, now, zone, blocked) }
+            continue
+        }
+        s.compare(mut out, r, x, day, now, zone, blocked, new_list)
+    }
+    let ids: Vec<str> = []
+    for id in s.bases.keys_view() { if !seen.contains(id) { ids.push(id.clone()) } }
+    ids.sort()
+    for id in ids {
+        let .Some(b) = s.bases.lookup(id) else { continue }
+        let .Some(x) = s.items.lookup(id) else { out.changes.push(forget(id)); continue }
+        // Never confirmed, or on another list: it is made below.
+        let gone = b.last is .Some(_) && !new_list
+        if s.belongs(x, day) && !gone && x.status == Status.Open { continue }
+        // Deleted in Reminders means off Today. The item stays, and so does a finished one.
+        if gone && s.belongs(x, day) && x.status == Status.Open { out.changes.push(.ItemToday(SetToday { id: id.clone() })) }
+        out.changes.push(forget(id))
+    }
+    for x in s.on_today(day) {
+        if x.kind != Kind.Action || x.status != Status.Open || seen.contains(x.id) { continue }
+        let b = s.bases.lookup(x.id)
+        if b is .Some(old) && old.last is .Some(_) && !new_list { continue }
+        if held(x.clean_text, blocked) is .Some(_) { out.held += 1; continue }
+        let next = Base { id: x.id.clone(), pending: .Some(x.fields()), was: .Some(x.fields()), at: now }
+        if !(b is .Some(old) && old.last is .None && old.pending == next.pending) { out.changes.push(.SyncBase(next)) }
+        out.pushes.push(Push { id: x.id.clone(), want: .Put(x.fields()) })
+    }
+    out
+}
+
+/// What to save when a push has landed.
+pub fn landed(p: Push, now: i64) -> Change {
+    match p.want { .Put(f) => .SyncBase(Base { id: p.id.clone(), last: .Some(f.clone()), at: now }), .Remove => forget(p.id) }
+}
+
+priv fn forget(id: str) -> Change { .SyncBase(Base { id: id.clone() }) }
+
+priv fn State.belongs(_s: State, x: Item, day: str) -> bool { x.kind == Kind.Action && x.status != Status.Archived && x.today_date == Option.Some(day.clone()) }
+
+/// Added on the phone. Finished ones are left there.
+priv fn State.bring_in(s: State, mut out: SyncPlan, r: Remote, id: str, day: str, now: i64, zone: Zone, blocked: Vec<str>) {
+    let title = trimmed(r.fields.title)
+    if title.is_empty() || r.fields.done { return }
+    if held(title, blocked) is .Some(_) { out.held += 1; return }
+    let x = s.capture(id, parse(title, now, zone, .Some(.Action)), now, zone, .None)
+    x.source = .Reminders
+    x.today_date = .Some(day.clone())
+    if r.fields.due is .Some(w) { x.due_at = .Some(w.at); x.due_has_time = w.has_time }
+    out.changes.push(.ItemUpsert(x.clone()))
+    out.changes.push(.SyncBase(Base { id: id.clone(), last: .Some(r.fields.clone()), pending: .Some(x.fields()), was: .Some(x.fields()), at: now }))
+    out.pushes.push(Push { id: id.clone(), key: r.key.clone(), want: .Put(x.fields()), seen: .Some(r.fields.clone()) })
+}
+
+priv fn State.compare(s: State, mut out: SyncPlan, r: Remote, x: Item, day: str, now: i64, zone: Zone, blocked: Vec<str>, new_list: bool) {
+    let kept = s.bases.lookup(x.id)
+    let base: Option<Base> = if new_list { .None } else { kept.clone() }
+    let here = x.fields()
+    if !s.belongs(x, day) && !(x.kind == Kind.Action && x.status == Status.Done && !r.fields.done && base is .Some(_)) {
+        // Not on Today any more. Without a base it was let go of before.
+        if kept is .None { return }
+        if new_list { out.changes.push(forget(x.id)); return }
+        if !r.fields.done { out.pushes.push(Push { id: x.id.clone(), key: r.key.clone(), want: .Remove, seen: .Some(r.fields.clone()) }); return }
+        // Finished on the phone after it left Today here: the check still counts.
+        if x.kind == Kind.Action && x.status == Status.Open { out.changes.push(.ItemDone(SetDone { id: x.id.clone(), done: true, at: now })) }
+        out.changes.push(forget(x.id))
+        return
+    }
+    if held(r.fields.title, blocked) is .Some(_) || held(x.clean_text, blocked) is .Some(_) { out.held += 1; return }
+    let there = as_kept(r.fields, here, zone)
+    if base is .Some(b) && b.last is .Some(l) { there = as_kept(there, l, zone) }
+    let named_at = s.named_at.lookup(x.id) ?? x.created_at
+    let m = merge(base, here, there, named_at >= r.changed_at)
+    if trimmed(m.fields.title).is_empty() { m.fields.title = here.title.clone() }
+    if m.lost_title is .Some(t) { out.changes.push(.TitleLost(LostTitle { id: x.id.clone(), text: t })) }
+    if m.fields == there && !r.id.is_empty() {
+        let done = Base { id: x.id.clone(), last: .Some(there.clone()), at: now }
+        if m.fields != here { out.changes.push(.SyncBase(Base { id: x.id.clone(), last: .Some(there.clone()), pending: .Some(there.clone()), was: .Some(here.clone()), at: now })) }
+        if m.fields != here || !(base is .Some(b) && b.last == done.last && b.pending is .None) { out.changes.push(.SyncBase(done)) }
+        return
+    }
+    let next = Base { id: x.id.clone(), last: .Some(there), pending: .Some(m.fields.clone()), was: .Some(here.clone()), at: now }
+    if !(base is .Some(b) && b.last == next.last && b.pending == next.pending && m.fields == here) { out.changes.push(.SyncBase(next)) }
+    out.pushes.push(Push { id: x.id.clone(), key: r.key.clone(), want: .Put(m.fields), seen: .Some(r.fields.clone()) })
+}
+
+/// A reminder holds one line and whole minutes. What only differs in that is not a change made on the phone.
+priv fn as_kept(there: Fields, ours: Fields, zone: Zone) -> Fields {
+    let out = there.clone()
+    if one_title(there.title) == one_title(ours.title) { out.title = ours.title.clone() }
+    if there.due is .Some(a) && ours.due is .Some(b) && a.has_time == b.has_time {
+        if (a.has_time && floor_div(a.at, 60_000) == floor_div(b.at, 60_000)) || (!a.has_time && zone.day(a.at) == zone.day(b.at)) { out.due = ours.due }
+    }
+    out
+}
+
+/// A title as Reminders holds it.
+pub fn one_title(text: str) -> str {
+    let parts: Vec<str> = []
+    for l in text.split("\n") { for p in l.split(" ") { if !trimmed(p).is_empty() { parts.push(trimmed(p)) } } }
+    std.text.join(parts, " ")
+}
+
+const NOTE: str = "Blood Brain item "
+
+/// The line in a reminder's notes that says which item it is.
+pub fn note_with(notes: str, id: str) -> str {
+    if !id_in(notes).is_empty() { return notes.clone() }
+    if trimmed(notes).is_empty() { "$NOTE$id" } else { "$notes\n$NOTE$id" }
+}
+
+pub fn id_in(notes: str) -> str {
+    for l in notes.split("\n") { if l.starts_with(NOTE) { return trimmed(l[NOTE.len()..l.len()]) } }
+    ""
+}
+
+/// A day without a time is kept as the end of that day's work.
+pub fn day_when(date: std.time.Date, zone: Zone) -> When { When { at: zone.ms(at_time(date, EOD_HOUR, 0)), has_time: false } }

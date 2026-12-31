@@ -1,0 +1,112 @@
+/// Meetings from the calendar in use, and getting ready for the next one. The calendar is only ever read.
+namespace blood_brain
+
+/// Where meetings come from. `Typed` is no calendar at all: `~` and a meeting that notes were saved in before.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Calendar { Sample, Mac, File, Typed }
+
+const PREP_MAX: u64 = 6
+
+/// Every meeting the app can offer now: the sample ones, or what was last read from the calendar.
+pub fn App.known(a: App) -> Vec<brain.Meeting> {
+    let out: Vec<brain.Meeting> = []
+    if a.links.calendar == Calendar.Sample { for m in a.state.meetings.values_view() { out.push(m.clone()) }; return out }
+    for e in a.cal { if !e.all_day && e.reply != brain.Reply.Declined && e.end_at > e.start_at { out.push(a.meeting_of(e)) } }
+    out
+}
+
+/// The same, and every meeting that ever had a note.
+fn App.all_meetings(a: App) -> Vec<brain.Meeting> {
+    let out = a.known()
+    if a.links.calendar == Calendar.Sample { return out }
+    for m in a.state.meetings.values_view() { if !a.cal.any(|e| e.id == m.id) { out.push(m.clone()) } }
+    out
+}
+
+/// Attendees become people the app already knows. Anyone else is left out, and their address is never kept.
+fn App.meeting_of(a: App, e: brain.Event) -> brain.Meeting {
+    let people: Vec<str> = []
+    for g in e.guests { if a.person_named(g) is .Some(slug) && !people.contains(slug) { people.push(slug) } }
+    brain.Meeting { id: e.id.clone(), title: e.title.clone(), day: a.zone.day(e.start_at), start_at: e.start_at, end_at: e.end_at, people }
+}
+
+/// `Tomas Vega`, `Vega, Tomas` or `tomas.vega@example.com`.
+fn App.person_named(a: App, guest: str) -> Option<str> {
+    let at = guest.find("@") ?? guest.len()
+    let words = brain.words(guest[0..at].clone().replace(".", " ").replace("_", " "))
+    if words.is_empty() { return .None }
+    for e in a.state.entities.values_view() {
+        if e.kind != brain.TagKind.Person { continue }
+        let names: Vec<str> = [e.name.clone()]
+        for n in e.aliases { names.push(n.clone()) }
+        for n in names {
+            let own = brain.words(n)
+            if own.len() == words.len() && own.all(|w| words.contains(w)) { return .Some(e.slug.clone()) }
+        }
+    }
+    .None
+}
+
+/// One meeting, from the calendar or from a note that was saved in it.
+pub fn App.meeting(a: App, id: str) -> Option<brain.Meeting> {
+    if a.links.calendar != Calendar.Sample { for e in a.cal { if e.id == id { return .Some(a.meeting_of(e)) } } }
+    a.state.meetings.lookup(id)
+}
+
+pub fn App.agenda(a: App) -> brain.Agenda {
+    if a.links.calendar != Calendar.Sample { return brain.agenda(a.cal, a.now, a.zone) }
+    let events: Vec<brain.Event> = []
+    for m in a.meetings { events.push(brain.Event { id: m.id.clone(), title: m.title.clone(), start_at: m.start_at, end_at: m.end_at, people: m.people.len() }) }
+    brain.agenda(events, a.now, a.zone)
+}
+
+/// The meeting a new note will belong to.
+pub fn App.linked(a: App) -> Option<brain.Meeting> {
+    let id = a.agenda().link() ?? return .None
+    if id == a.unlinked { return .None }
+    a.meeting(id)
+}
+
+/// Each meeting keeps one colour, by its place in its own day.
+pub fn App.hue(a: App, id: str) -> u64 {
+    let .Some(m) = a.meeting(id) else { return 0 }
+    let n: u64 = 0
+    for o in if m.day == a.day() { a.meetings.clone() } else { a.known() } {
+        if o.day == m.day && (o.start_at < m.start_at || (o.start_at == m.start_at && o.id < m.id)) { n += 1 }
+    }
+    n % 5
+}
+
+/// The next moment the panel must be drawn again for its countdown. Only while it is open, and only in the last five minutes.
+pub fn App.next_beat(a: App) -> Option<u64> {
+    if !a.panel { return .None }
+    if a.agenda().slot is .Next(e, near) && near == brain.Near.FiveMinutes {
+        let wait = (e.start_at - a.now) % 1000
+        return .Some(a.now_ns + (if wait <= 0 { 1000 } else { wait }).to_u64() * 1_000_000 + 1_000_000)
+    }
+    .None
+}
+
+/// The newest notes, for the panel. One that is under Get ready is only shown there, so the keyboard knows which row it is on.
+pub fn App.just_saved(a: App) -> Vec<brain.Item> {
+    let out: Vec<brain.Item> = []
+    for x in a.saved { if !a.prep.any(|p| p.id == x.id) { out.push(x.clone()) } }
+    out
+}
+
+/// Open actions first, then facts, about the people in a meeting. Newest first.
+fn App.refresh_prep(mut a: App) {
+    a.prep = []
+    let .Some(m) = a.meeting(a.prep_for) else { a.prep_for = ""; return }
+    let actions: Vec<(i64, u64)> = []
+    let facts: Vec<(i64, u64)> = []
+    let items = a.state.items.values_view()
+    for i in 0..items.len {
+        if items[i].status != brain.Status.Open { continue }
+        if !items[i].tags.any(|t| t.kind == brain.TagKind.Person && m.people.contains(t.slug)) { continue }
+        if items[i].kind == brain.Kind.Action { actions.push((items[i].created_at, i)) } else { facts.push((items[i].created_at, i)) }
+    }
+    for x in a.newest(move actions, PREP_MAX) { a.prep.push(x.clone()) }
+    for x in a.newest(move facts, PREP_MAX) { if a.prep.len() < PREP_MAX { a.prep.push(x.clone()) } }
+}

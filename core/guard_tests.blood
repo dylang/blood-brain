@@ -1,0 +1,53 @@
+/// Every number here is invented, or from a range kept for examples.
+namespace brain
+
+fn why(text: str) -> Option<Held> { held(text, ["Fabrikam", "Acme Corp", "Zoë & Sons"]) }
+
+test "phone numbers are held, however they are written" {
+    for t in ["Call 555-0142", "call (212) 555-0142 today", "212.555.0142", "212 555 0142", "+1 212 555 0142", "+44 20 7946 0958", "020 7946 0958", "01 23 45 67 89", "2125550142"
+        "tel:+12125550142", "ring +49 (0)30 123456", "212‑555‑0142", "２１２ 555 0142", "Try 1-800-555-0142 on 2026-12-29", "x2125550142x", "2026-12-29 212-555-0142"] {
+        if why(t) != .Some(.Phone) { dbg(t.clone()) }
+        assert why(t) == .Some(.Phone)
+    }
+}
+
+test "account numbers are held" {
+    for t in ["Account 48213", "acct no. 00-48213", "customer id AB48213", "Policy number: 123 456", "4111 1111 1111 1111", "4111111111111111", "3782-822463-10005", "GB29 NWBK 6016 1331 9268 19", "Ref 123456789", "see https://example.com/view?id=123456789"] {
+        if why(t) != .Some(.Account) { dbg(t.clone()) }
+        assert why(t) == .Some(.Account)
+    }
+}
+
+test "words on the list are held, whatever their case, accents or place" {
+    for (t, w) in [("Ask fabrikam about it", "Fabrikam"), ("FABRIKAM's plan", "Fabrikam"), ("the Acme  Corp. renewal", "Acme Corp"), ("notes for #acme-corp", "Acme Corp"), ("#acmecorp", "Acme Corp"), ("lunch with zoe & sons", "Zoë & Sons")] {
+        assert why(t) == .Some(.Word(w.clone()))
+    }
+}
+
+test "ordinary lines are not held" {
+    for t in ["Send Q1 numbers by 3:30 pm", "Freeze on 2026-12-29 at 10", "Due 12/29/2026", "29.12.2026 kickoff", "backup-20261229", "Budget is $$1,500,000", "Pi is 3.14159265", "Version 1.20.300", "BRAIN-48213 is fixed"
+        "Room 100, 2026 plan", "The acme of style", "corporate cards", "Fabrikams", "30-60-90 plan", "", "Open 9-5, Mon-Fri", "2025/2026", "192.168.10.24", "Hire 12 in 2026 and 14 in 2027", "The account 2026 plan"] {
+        if why(t) is .Some(_) { dbg(t.clone()) }
+        assert why(t) is .None
+    }
+}
+
+test "only new words are checked, so a note from before the list still opens and moves" {
+    let s = State.new()
+    let old = item("a", "Fabrikam plan")
+    let _ = s.apply(Entry { hlc: next_clock("", NOW, "mac"), change: .ItemUpsert(old.clone()) })
+    let list: Vec<str> = ["Fabrikam"]
+    old.due_at = .Some(NOW)
+    assert s.held_in(.ItemUpsert(old.clone()), list) is .None
+    old.clean_text = "Fabrikam plan, again"
+    assert s.held_in(.ItemUpsert(old.clone()), list) is .Some(_)
+    assert s.held_in(.ItemUpsert(item("b", "Fabrikam")), list) is .Some(_)
+    let person = Entity { slug: "bo", kind: .Person, name: "Bo", details: [Detail { label: "Phone", value: "212-555-0142" }] }
+    assert s.held_in(.EntityUpsert(person), list) == .Some(.Phone)
+    assert s.held_in(.MeetingNotes(Meeting { id: "m", title: "Fabrikam call", day: "2026-12-28", start_at: NOW, end_at: NOW + 1 }), list) is .Some(_)
+    assert s.held_in(.SyncBase(Base { id: "a", pending: .Some(Fields { title: "call 212-555-0142", done: false }) }), list) == .Some(.Phone)
+}
+
+test "the list is one word or name on each line" {
+    assert read_blocked("# notes\r\n Fabrikam \n\nAcme Corp\nFabrikam\n --- \n") == ["Fabrikam", "Acme Corp"]
+}
