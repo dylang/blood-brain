@@ -24,6 +24,7 @@ changes and stops, and both sides must end the same.
 
 ```sh
 export BLOOD_TOOLCHAIN=0.0.25 O=$(mktemp -d); mkdir $O/pics
+blood pkg fetch
 blood test core; blood test link; blood test app
 blood build app --release -o $O/brain
 
