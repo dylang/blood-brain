@@ -35,6 +35,8 @@ You need an Apple silicon Mac, Xcode's command line tools and Blood 0.0.25.
 ```sh
 curl -fsSL https://blood-lang.org/install.sh -o install.sh   # read it before you run it
 sh install.sh --version 0.0.25
+export BLOOD_TOOLCHAIN=0.0.25
+blood pkg fetch
 sh build.sh                                                  # makes "build/Blood Brain.app"
 ```
 
