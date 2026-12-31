@@ -217,7 +217,7 @@ test "suggestions wait through a restart, and one already decided does not come 
         let kept = read_suggestions("/v")
         assert kept.len() == 2
         let b = App.new(zone(), LATE)
-        b.act(.Told(.Ready { state: w.state.clone(), reviewed: w.state.rolled_to.clone(), links: Links {}, blocked: [], suggestions: kept }))
+        b.act(.Told(.Ready { state: w.state.clone(), links: Links {}, blocked: [], suggestions: kept }))
         assert b.suggested(id).len() == 1 && b.suggested(id)[0].id != first
         std.sys.Fs.write_durable("/v/suggestions.json", std.bytes.of_str("[{").view_of(), .Ordered)?
         assert read_suggestions("/v").is_empty()

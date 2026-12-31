@@ -299,7 +299,7 @@ pub fn tour() -> Vec<Step> {
 /// Put a calendar file with a meeting in 8 minutes in the folder first, or the button for it is not there.
 pub fn links_tour() -> Vec<Step> {
     [
-        Step { name: "open", keys: "", ok: { a => a.ready } },
+        Step { name: "open", keys: "", shot: "1-stream", ok: { a => a.ready } },
         Step { name: "connections", keys: "<Connections>", shot: "11-connections", ok: { a => a.tab == Tab.Connect } },
         Step { name: "choices", keys: "<Click page>panes>left>connect>Calendar>head>change>", shot: "11b-choices", ok: { a => a.changing is .Some(_) } },
         Step { name: "file", keys: "<Click page>panes>left>connect>Calendar>choices>Calendar file>", shot: "11c-file", ok: { a => a.works(.Calendar) } },

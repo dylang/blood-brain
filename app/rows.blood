@@ -114,11 +114,37 @@ pub fn check_box(mut v: ui.View<Msg>, x: brain.Item) {
     v.describe_click_label("Done: ${x.clean_text}")
 }
 
-pub fn carried(mut v: ui.View<Msg>, x: brain.Item) {
-    if x.rolled_days == 0 || x.status != brain.Status.Open { return }
-    v.row("carried", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
-        v.system_symbol("again", "arrow.clockwise", 14.0, 11.0, 1, .Color { color: amber() })
-        v.text("days", "${x.rolled_days}d", v.style(ink(13.0, ui.FACE_REGULAR, amber())))
+pub const TAG_H: f32 = 22.0
+
+pub fn is_carried(x: brain.Item) -> bool { x.rolled_days > 0 && x.status == brain.Status.Open }
+
+/// How loud the tag is, from 0 for one day to 5 for two weeks.
+pub fn heat(days: u64) -> u64 { if days < 2 { 0 } else if days < 3 { 1 } else if days < 5 { 2 } else if days < 7 { 3 } else if days < 14 { 4 } else { 5 } }
+
+/// An action that was not done in time. The tag goes from a thin outline to a burning red block.
+pub fn carried(mut v: ui.View<Msg>, x: brain.Item, room: f32) {
+    if !is_carried(x) { return }
+    let hot = heat(x.rolled_days)
+    let dark = ui.Color.from_rgb(0x2A0A08, 1.0)
+    // The block, its edge and its words.
+    let (block, edge, words): (Option<ui.Color>, Option<ui.Color>, ui.Color) = match hot {
+        0 => (.None, .Some(light(0.28)), quiet())
+        1 => (.None, .Some(amber()), amber())
+        2 => (.Some(amber()), .None, dark)
+        3 => (.Some(ui.Color.from_rgb(0xFF8038, 1.0)), .None, dark)
+        4 => (.Some(button_red()), .None, paper())
+        _ => (.Some(button_red()), .Some(ui.Color.from_rgb(0xFFD05C, 1.0)), paper())
+    }
+    let days = "${x.rolled_days} ${if x.rolled_days == 1 { "day" } else { "days" }}"
+    let font = ui.Font.sized(12.0, if hot < 2 { ui.FACE_MEDIUM } else { ui.FACE_SEMIBOLD })
+    let text = if hot == 5 { "CARRIED OVER ${std.text.upper(days)}" } else { "Carried over $days" }
+    let icons = if hot == 5 { 40.0f32 } else { 20.0 }
+    if v.measure_text(text, font) + icons + 16.0 > room { text = "Carried $days" }
+    let st = ui.Style { radius: 6.0, pad: ui.Insets.xy(7.0, 0.0), bg: block, border: edge, border_w: if edge is .None { 0.0 } else if hot == 5 { 2.0 } else { 1.0 } }
+    v.row("carried", ui.Box { w: .Hug, h: .Fixed(TAG_H), gap: 4.0, align: .Center, style: v.style(st) }) { mut v =>
+        v.system_symbol("again", if hot < 3 { "arrow.clockwise" } else if hot < 4 { "exclamationmark.triangle.fill" } else { "flame.fill" }, 14.0, 11.0, 1, .Color { color: words })
+        v.text("days", text, v.style(ui.Style { font, color: .Some(words) }))
+        if hot == 5 { v.system_symbol("more", "flame.fill", 14.0, 11.0, 1, .Color { color: words }) }
     }
 }
 
@@ -154,6 +180,7 @@ pub fn item_row(mut v: ui.View<Msg>, a: App, x: brain.Item, o: RowKind) {
         v.col("body", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
             let ink_now = if x.status == brain.Status.Done { quiet() } else { paper() }
             linked_text(mut v, "text", x.clean_text, ink(14.0, ui.FACE_REGULAR, ink_now), .Some(.Edit(pick.clone())), grip)
+            carried(mut v, x, o.room - 50.0)
             if x.remind_at is .Some(at) && x.status == brain.Status.Open {
                 v.row("bell", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
                     v.system_symbol("b", "bell", 14.0, 11.0, 1, .Color { color: amber() })
@@ -167,7 +194,6 @@ pub fn item_row(mut v: ui.View<Msg>, a: App, x: brain.Item, o: RowKind) {
                 v.text("from", "${m.title}, ${a.clock(x.created_at)}", v.style(ink(13.0, ui.FACE_REGULAR, hue(a.hue(id)))))
             }
         }
-        carried(mut v, x)
         if o.due && x.due_at is .Some(at) {
             let text = brain.due_text(at, x.due_has_time, a.day(), a.zone)
             v.text("due", if text.is_empty() { "Today" } else { text }, v.style(ink(13.0, ui.FACE_REGULAR, if x.status == brain.Status.Done { quiet() } else { amber() })))

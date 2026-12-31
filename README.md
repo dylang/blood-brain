@@ -8,7 +8,7 @@ A Mac app for what you know and what you owe people. Type one line, and it works
 
 **Written in [Blood](https://blood-lang.org/)**, window and all. It is a side project for learning the language, made for one person on one Mac.
 
-![The main window. A typed line shows its action, due time and person. Below are facts, actions and the plan for today.](docs/images/today.png)
+![The main window. Facts and actions side by side, with the plan for today. Actions carried over have a tag, from a grey outline for 1 day to red with a flame for 9.](docs/images/today.png)
 
 *Everything in these pictures is invented sample data.*
 
@@ -18,7 +18,7 @@ A Mac app for what you know and what you owe people. Type one line, and it works
 - **Floating panel.** `Control Option Space` opens it over any app. It counts down to your next meeting, and **Get ready** lists what is open with the people in it.
 - **Ask Brain.** End a line with `?` and the notes that match show at once. Claude then writes a short answer from them and says which notes it used. An answer that names no real note is thrown away.
 - **Meetings.** Your day as a strip. Paste notes into a meeting and choose which facts and actions to keep.
-- **Today.** Actions sit beside your meetings by the hour. What you do not finish carries over, and a morning review asks what still matters.
+- **Today.** Actions sit beside your meetings by the hour. What you do not finish carries over by itself, with a tag that gets louder the longer you leave it.
 - **Find.** One box searches people, projects, tags, notes, meetings, past questions and finished work.
 - **Work Complete.** Everything you finished, by date.
 - **Reminders** on any fact or action.

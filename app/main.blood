@@ -65,7 +65,7 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_00
 /// The same question the window would ask, printed with its notes.
 priv fn ask_once(v: Vault, dir: str, text: str, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let a = App.new(v.zone, now)
-    a.act(.Told(.Ready { state: v.state.clone(), reviewed: v.state.rolled_to.clone(), links: Links {}, blocked: v.blocked.clone(), suggestions: [] }))
+    a.act(.Told(.Ready { state: v.state.clone(), links: Links {}, blocked: v.blocked.clone(), suggestions: [] }))
     a.effects = []
     a.draft = if text.ends_with("?") { text.clone() } else { "$text?" }
     if brain.held(a.draft, a.blocked) is .Some(_) { return problem("Not asked. The question has a blocked word, or looks like it has a phone or account number.") }

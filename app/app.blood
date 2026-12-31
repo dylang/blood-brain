@@ -28,8 +28,6 @@ const PLACES: u64 = 50
 pub const PAGE: u64 = 60
 /// Notes per person that the filter looks through.
 const NOTES_MAX: u64 = 200
-/// After this many days the review suggests taking an item off Today.
-pub const STALE_DAYS: u64 = 3
 
 @derive(Eq) pub enum Target { Item(str), Name(str), Role(str), Detail(str, u64), Note(str), Remind(str), NewEntity(brain.TagKind)
     /// Notes pasted into a meeting, and a suggestion from them.
@@ -84,7 +82,6 @@ pub enum Msg {
     Test(Card), TestAll, Change(Card), Use(Use), PickFile, File(str), CopyDetails(Card), Reveal(str), FixCalendar
     NoDue, Untag(u64), Tag(u64), Save, Cancel, Delete
     Drag { id: str, hour: u64 }, Drop { id: str, hour: u64 }, DragOff, Carry(Carry), Switch(str)
-    Keep(str), NotToday(str), KeepAll
     Question(str), AskAgain, Meet(str), OtherDay(bool), KeepIt { id: str, pin: bool }, SkipIt(str), PickNotes, NotesFile(str)
     Undo, ToastOver, GlowOver, Keys, Link(str), FixKeys, HideNotice(u64)
 }
@@ -167,10 +164,6 @@ pub struct App {
     /// Goes up when the picked row should be scrolled into view.
     pub reveal: u64 = 0
     pub notices: Vec<str> = []
-
-    pub reviewed: str = ""
-    pub review: Vec<brain.Item> = []
-    kept: Set<str> = Set.new()
 
     pub facts: Vec<brain.Item> = []
     pub owed: Vec<brain.Item> = []
@@ -274,10 +267,6 @@ pub fn App.refresh(mut a: App) {
     a.meetings = []
     for m in a.known() { if m.day == day { a.meetings.push(m.clone()) } }
     a.meetings.sort_by { x, y => if x.start_at != y.start_at { x.start_at.cmp(y.start_at) } else { x.id.cmp(y.id) } }
-    a.review = []
-    if a.ready && a.reviewed < day {
-        for x in a.today { if x.status == brain.Status.Open && x.rolled_days > 0 && !a.kept.contains(x.id) { a.review.push(x.clone()) } }
-    }
     a.refresh_prep()
     a.refresh_people()
     a.hold_pick()
@@ -488,8 +477,8 @@ pub fn App.entity(a: App, key: str) -> brain.Entity {
 pub fn App.rows(a: App, side: Side) -> Vec<str> {
     let out: Vec<str> = []
     match side {
-        .Know => { if a.tab == Tab.Stream && a.review.is_empty() { for x in a.facts { out.push(x.id.clone()) } } },
-        .Owe => { if a.tab == Tab.Stream { for x in if a.review.is_empty() { a.owed.clone() } else { a.review.clone() } { out.push(x.id.clone()) } } },
+        .Know => { if a.tab == Tab.Stream { for x in a.facts { out.push(x.id.clone()) } } },
+        .Owe => { if a.tab == Tab.Stream { for x in a.owed { out.push(x.id.clone()) } } },
         .Today => {
             let (loose, timed, _) = a.today_parts()
             for x in loose { out.push(x.id.clone()) }
@@ -1173,7 +1162,7 @@ priv fn App.visit_spot(mut a: App, tab: Tab, person: str, filter: str, spot: str
 priv fn App.show(mut a: App, p: Place) {
     a.tab = p.tab
     // Only tabs that draw their two lists can be scrolled.
-    a.scroll_to = if p.tab == Tab.Find || p.tab == Tab.Work || (p.tab == Tab.Stream && a.review.is_empty()) { .Some(p.scroll) } else { .None }
+    a.scroll_to = if p.tab == Tab.Find || p.tab == Tab.Work || p.tab == Tab.Stream { .Some(p.scroll) } else { .None }
     a.filter = p.filter.clone()
     a.scroll = p.scroll
     a.person = p.person.clone()
@@ -1216,21 +1205,6 @@ fn App.next_person(mut a: App, down: bool) {
     a.person = list[i].clone()
     a.reveal += 1
     a.refresh_people()
-}
-
-// ---- the morning review ----
-
-priv fn App.end_review(mut a: App) {
-    let day = a.day()
-    a.reviewed = day.clone()
-    a.kept = Set.new()
-    a.jobs.push(.Reviewed { day })
-    a.refresh()
-}
-
-priv fn App.keep(mut a: App, id: str) {
-    let _ = a.kept.insert(id.clone())
-    if a.review.len() <= 1 { a.end_review() } else { a.refresh() }
 }
 
 // ---- messages ----
@@ -1302,9 +1276,6 @@ pub fn App.act(mut a: App, move m: Msg) {
         },
         .Drag { id, hour } => a.drag = .Some((id, hour)),
         .Drop { id, hour } => { a.drag = .None; a.set_time(id, a.hour(hour)) },
-        .Keep(id) => a.keep(id),
-        .NotToday(id) => { let _ = a.kept.insert(id.clone()); a.pin(id); if a.review.len() <= 1 { a.end_review() } else { a.refresh() } },
-        .KeepAll => a.end_review(),
         .Undo => { if a.toast.clone() is .Some(t) { a.toast = .None; let _ = a.send(t.undo.clone()); if t.back is .Some(s) { a.put_back(s) } } },
         .ToastOver => a.toast = .None,
         .GlowOver => a.glow_ns = .None,
@@ -1383,13 +1354,12 @@ priv fn App.tick(mut a: App) {
 
 priv fn App.told(mut a: App, move d: Done) {
     match move d {
-        .Ready { state, reviewed, links, blocked, suggestions } => {
+        .Ready { state, links, blocked, suggestions } => {
             // One that was kept or skipped just before the app stopped is not offered again.
             for s in suggestions { if !state.resolved.contains(s.id) { a.suggestions.push(s.clone()) } }
             a.blocked = blocked
             a.state = state
             a.links = links
-            a.reviewed = reviewed
             a.ready = true
             for x in a.state.items.values_view() { a.learn(x) }
             a.looked = a.zone.day(a.now)
@@ -1610,7 +1580,6 @@ pub fn App.press(mut a: App, win: Win, key: Press) {
         }
         return
     }
-    let in_review = p.side == Side.Owe && !a.review.is_empty()
     match key {
         .Left => a.sideways(false),
         .Right => a.sideways(true),
@@ -1623,8 +1592,6 @@ pub fn App.press(mut a: App, win: Win, key: Press) {
             'm' => a.open_menu(p, -1.0, -1.0),
             's' => a.switch_kind(p.id),
             'r' => a.remind_menu(Menu { pick: p, choices: [], x: -1.0, y: -1.0 }),
-            'k' => { if in_review { a.act(.Keep(p.id.clone())) } },
-            'n' => { if in_review { a.act(.NotToday(p.id.clone())) } },
             _ => {},
         },
         _ => {},
