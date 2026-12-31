@@ -8,11 +8,17 @@ pub enum Job {
     /// The morning review of this day is over.
     Reviewed { day: str }
     KeepLinks { links: Links }
+    /// What was found in meeting notes and is not kept or skipped yet.
+    KeepSuggestions { list: Vec<brain.Suggestion> }
     Stop
 }
 
 pub enum Done {
-    Ready { state: brain.State, reviewed: str, links: Links, blocked: Vec<str> }
+    Ready { state: brain.State, reviewed: str, links: Links, blocked: Vec<str>, suggestions: Vec<brain.Suggestion> }
+    /// What Claude said, not checked yet.
+    Said { ticket: u64, text: str, why: Option<blood_link.Why> }
+    /// A file of meeting notes. It is read once and never saved.
+    NotesText { meeting: str, text: Option<str> }
     /// The list of blocked words, read again.
     Blocked { list: Vec<str> }
     /// The answer to a read of the Reminders list, and the items whose push landed.
@@ -56,7 +62,7 @@ pub fn work(dir: str, sample: bool, line: Line) needs { std.sys.Fs, std.sys.Cloc
         let links = read_links(dir)
         if sample && !std.sys.Fs.exists("$dir/$SAMPLE_FILE")? { std.sys.Fs.write_durable("$dir/$SAMPLE_FILE", std.bytes.of_str(sample_file(v.zone, now)).view_of(), .Ordered)? }
         if sample && !std.sys.Fs.exists("$dir/$BLOCKED_FILE")? { std.sys.Fs.write_durable("$dir/$BLOCKED_FILE", std.bytes.of_str(BLOCKED_START).view_of(), .Ordered)? }
-        tell(line, .Ready { state: v.state.clone(), reviewed, links, blocked: v.blocked.clone() })
+        tell(line, .Ready { state: v.state.clone(), reviewed, links, blocked: v.blocked.clone(), suggestions: read_suggestions(dir) })
         settle(mut v, now, line)
         serve(mut v, dir, line)
     } catch {
@@ -76,6 +82,12 @@ priv fn links_path(dir: str) -> str { "$dir/connections.json" }
 /// A file that cannot be read means the first choices again. Nothing in it is a note.
 fn read_links(dir: str) -> Links needs { std.sys.Fs } {
     try { std.json.decode<Links>(std.text.from_utf8(std.sys.Fs.read(links_path(dir))?)?)? } catch { _ => Links {} }
+}
+
+priv fn suggestions_path(dir: str) -> str { "$dir/suggestions.json" }
+
+fn read_suggestions(dir: str) -> Vec<brain.Suggestion> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<brain.Suggestion>>(std.text.from_utf8(std.sys.Fs.read(suggestions_path(dir))?)?)? } catch { _ => [] }
 }
 
 priv fn serve(mut v: Vault, dir: str, line: Line) needs { std.sys.Fs, Wake } {
@@ -99,6 +111,7 @@ priv fn serve(mut v: Vault, dir: str, line: Line) needs { std.sys.Fs, Wake } {
             },
             .Reviewed { day } => { try { keep_reviewed(dir, day)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The review will be shown again today, because the disk refused to remember it." }) } },
             .KeepLinks { links } => { try { std.sys.Fs.write_durable(links_path(dir), std.bytes.of_str(std.json.encode(links)).view_of(), .Ordered)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The disk refused to remember your choice in Connections." }) } },
+            .KeepSuggestions { list } => { try { std.sys.Fs.write_durable(suggestions_path(dir), std.bytes.of_str(std.json.encode(list)).view_of(), .Ordered)? } catch { _ => tell(line, .Failed { ticket: 0, why: "The disk refused to remember the suggestions from your meeting notes." }) } },
             .Stop => {
                 if behind is .Some(now) { settle(mut v, now, line) }
                 return

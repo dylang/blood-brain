@@ -6,6 +6,7 @@ const HELP: str = "usage: blood_brain             open the window on invented sa
   add TEXT       save a line, the way the capture field will
   today          show today's list
   find WORDS     search, best match first
+  ask TEXT       ask the notes. Sends the question and up to 12 matching notes to Claude
   done ID        check an item off
   sync           take in edits made to the Markdown files, and rebuild anything missing
 "
@@ -30,7 +31,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
                 provide { ui.desktop.Host.Live, objc.DarwinBlockRuntime } {
                     let (tray, block) = blood_link.open_tray()
                     defer objc.block_release(move block)
-                    provide { blood_link.AppleMac(tray), blood_link.ClaudeCode(home, "$dir/.index/claude") } { run_window(dir, true, move play)? }
+                    if play is .Some(_) { return provide { blood_link.AppleMac(tray), Canned } { run_window(dir, true, move play)? } }
+                    provide { blood_link.AppleMac(tray), blood_link.ClaudeCode(home, "$dir/.index/claude") } { run_window(dir, true, .None)? }
                 }
             }
         } catch { _ => problem("The window could not be opened.") }
@@ -60,7 +62,28 @@ priv fn problem(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintl
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
-priv fn run(dir: str, command: str, rest: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+/// The same question the window would ask, printed with its notes.
+priv fn ask_once(v: Vault, dir: str, text: str, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let a = App.new(v.zone, now)
+    a.act(.Told(.Ready { state: v.state.clone(), reviewed: v.state.rolled_to.clone(), links: Links {}, blocked: v.blocked.clone(), suggestions: [] }))
+    a.effects = []
+    a.draft = if text.ends_with("?") { text.clone() } else { "$text?" }
+    if brain.held(a.draft, a.blocked) is .Some(_) { return problem("Not asked. The question has a blocked word, or looks like it has a phone or account number.") }
+    a.ask()
+    let home = (std.sys.Env.var("HOME") ?? return problem("The home folder was not found.")).clone()
+    for e in move std.mem.take(mut a.effects) {
+        if e is .Reach(.Ask { ticket, input }) {
+            let (said, why) = provide { blood_link.ClaudeCode(home, "$dir/.index/claude") } { claude_says(brain.ANSWER_PROMPT, input, brain.ANSWER_FORM, blood_link.ANSWER_SECONDS) }
+            a.act(.Told(.Said { ticket, text: said, why }))
+        }
+    }
+    let .Some(q) = a.question.clone() else { return 1 }
+    std.sys.Stdio.write_out("${if !q.answer.is_empty() { q.answer } else if q.unknown { "Your notes do not say." } else if a.ask_why.lookup(q.id) is .Some(w) { ask_problem(w) } else { "Nothing in your notes matches." }}\n")?
+    for x in a.paged { std.sys.Stdio.write_out("  ${if q.cites.contains(x.id) { "*" } else { "-" }} ${brain.excerpt(x.clean_text, "")}\n")? }
+    if q.answer.is_empty() && !q.unknown { 1 } else { 0 }
+}
+
+priv fn run(dir: str, command: str, rest: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env }
     fails { std.sys.IoError, VaultError, bsqlite.Error, std.os.Errno } {
     let now = now_ms()
     let v = Vault.open(dir, "mac", local_zone())?
@@ -70,7 +93,7 @@ priv fn run(dir: str, command: str, rest: str) -> u8 needs { std.sys.Fs, std.sys
         "add" => {
             let p = brain.parse(rest, now, v.zone, .None)
             if brain.trimmed(rest).is_empty() { return problem("Nothing to save.") }
-            if p.mode == brain.Mode.Ask { return problem("That is a question. Asking is not built yet.") }
+            if p.mode == brain.Mode.Ask { return problem("That is a question. Use ask.") }
             let (high, low) = random_pair()?
             let x = v.state.capture(brain.ulid(now, high, low), p, now, v.zone, .None)
             v.save([.ItemUpsert(x.clone())], now)?
@@ -80,6 +103,7 @@ priv fn run(dir: str, command: str, rest: str) -> u8 needs { std.sys.Fs, std.sys
             if !v.state.items.contains(rest) { return problem("No item has that ID.") }
             v.save([.ItemDone(brain.SetDone { id: rest.clone(), done: true, at: now })], now)?
         },
+        "ask" => return ask_once(v, dir, rest, now)?,
         "today" | "find" | "sync" => {},
         _ => { std.sys.Stdio.eprintln(HELP); return 2 },
     }

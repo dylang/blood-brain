@@ -1,0 +1,280 @@
+/// Ask Brain and meeting notes: what is sent, what is refused, and what is kept.
+namespace blood_brain
+
+const HELPER: str = "Who will help with self-serve runners?"
+const ANSWER: str = "page>panes>left>ask>answer>"
+
+/// What the app just asked Claude: the ticket, all the text, and whether it is about meeting notes. 0 means nothing was sent.
+fn told_claude(mut a: App) -> (u64, str, bool) {
+    let out: (u64, str, bool) = (0, "", false)
+    for e in move std.mem.take(mut a.effects) {
+        if e is .Reach(x) {
+            match x { .Ask { ticket, input } => out = (ticket, input.clone(), false), .Extract { ticket, input } => out = (ticket, input.clone(), true), _ => {} }
+        }
+    }
+    out
+}
+
+fn typed(mut a: App, text: str) { hear(mut a, text, ENTER, "") }
+fn replied(mut a: App, ticket: u64, text: str) { a.act(.Told(.Said { ticket, text: text.clone(), why: .None })) }
+fn refused(mut a: App, ticket: u64, why: blood_link.Why) { a.act(.Told(.Said { ticket, text: "", why: .Some(why) })) }
+
+/// Opens a meeting and reads notes into it, the way a paste does.
+fn paste(mut a: App, meeting: str, text: str) {
+    a.act(.Meet(meeting.clone()))
+    a.act(.Edit(Pick { side: .Page, id: "f:notes" }))
+    if a.edit.clone() is .Some(e) { a.edit = .Some(Edit { text: text.clone(), ..e }) }
+    let _ = a.commit()
+}
+
+fn arch(a: App) -> str { "arch-${a.day()}" }
+
+test "an answer shows the notes it came from, and is still there after a restart" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        typed(mut a, HELPER)
+        let (ticket, input, notes) = told_claude(mut a)
+        assert ticket > 0 && !notes && a.tab == Tab.Ask && a.draft.is_empty()
+        assert input.contains(HELPER) && input.contains("Maya from IT will help with self-serve runners")
+        // The notes show before Claude has said a word.
+        assert a.paged.any(|x| x.clean_text == "Maya from IT will help with self-serve runners") && says(a, .Main, "${ANSWER}t").contains("matching notes")
+        let .Some(q) = a.question.clone() else { assert false; return }
+        replied(mut a, ticket, "{\"found\":true,\"answer\":\"Maya from IT.\",\"cites\":[1]}")
+        assert says(a, .Main, "${ANSWER}t").contains("Maya from IT.") && a.paged[0].id == q.found[0]
+        save(mut a, mut v)?
+        let w = Vault.open("/v", "mac", zone())?
+        assert w.state.questions.lookup(q.id) is .Some(x) && x.answer == "Maya from IT." && x.cites == [q.found[0].clone()]
+        // It is found by its words, and opens again.
+        a.act(.Go(.Find))
+        a.filter = "maya runners"
+        a.refresh()
+        assert a.hit_questions.len() == 1 && a.finds().contains("question/${q.id}")
+        a.act(.Go(.Stream))
+        a.act(.Question(q.id))
+        assert a.tab == Tab.Ask && a.question is .Some(x) && x.answer == "Maya from IT."
+        assert told_claude(mut a).0 == 0
+    }
+}
+
+test "an answer without a real source is thrown away, and the notes stay" {
+    provide { std.sys.MemFs } {
+        for bad in ["{\"found\":true,\"answer\":\"Maya.\",\"cites\":[]}", "{\"found\":true,\"answer\":\"Maya.\",\"cites\":[99]}", "Maya.", "", "{\"found\":true,\"answer\":\"Call 212-555-0142.\",\"cites\":[1]}"] {
+            let (a, _) = fresh()?
+            typed(mut a, HELPER)
+            let n = a.paged.len()
+            replied(mut a, told_claude(mut a).0, bad)
+            assert a.question is .Some(q) && q.answer.is_empty() && q.cites.is_empty() && a.paged.len() == n && n > 0
+            assert says(a, .Main, "${ANSWER}t").contains("was not used")
+        }
+        let (a, _) = fresh()?
+        typed(mut a, HELPER)
+        replied(mut a, told_claude(mut a).0, "{\"found\":false,\"answer\":\"\",\"cites\":[]}")
+        assert says(a, .Main, "${ANSWER}t").contains("Your notes do not say") && !a.paged.is_empty()
+    }
+}
+
+test "each way Claude can fail says so, and asking again can work" {
+    provide { std.sys.MemFs } {
+        for why in [blood_link.Why.SignedOut, .Offline, .RateLimited, .NotInstalled, .TimedOut] {
+            let (a, _) = fresh()?
+            typed(mut a, HELPER)
+            refused(mut a, told_claude(mut a).0, why)
+            let line = says(a, .Main, "${ANSWER}t")
+            assert line.contains(ask_problem(why)) && line.contains("Your notes that match are below") && !a.paged.is_empty()
+            a.act(.AskAgain)
+            replied(mut a, told_claude(mut a).0, "{\"found\":true,\"answer\":\"Maya.\",\"cites\":[1]}")
+            assert a.question is .Some(q) && q.answer == "Maya." && a.ask_why.is_empty()
+        }
+        // One that never comes back is given up, and is ignored if it comes later.
+        let (a, _) = fresh()?
+        typed(mut a, HELPER)
+        let late = told_claude(mut a).0
+        a.now += 130_000
+        a.act(.Tick)
+        assert a.thoughts.is_empty() && says(a, .Main, "${ANSWER}t").contains("in time")
+        replied(mut a, late, "{\"found\":true,\"answer\":\"Maya.\",\"cites\":[1]}")
+        assert a.question is .Some(q) && q.answer.is_empty()
+    }
+}
+
+test "nothing is sent with Search only, without a match, or with a blocked word" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        a.links.ai = .Search
+        typed(mut a, HELPER)
+        assert told_claude(mut a).0 == 0 && !a.paged.is_empty() && says(a, .Main, "${ANSWER}t").contains("These notes match")
+        a.links.ai = .Claude
+        typed(mut a, "Where is the zeppelin?")
+        assert told_claude(mut a).0 == 0 && says(a, .Main, "${ANSWER}t").contains("nothing was sent")
+        // The question itself is held, and stays in the field.
+        typed(mut a, "Who called 212-555-0142?")
+        assert told_claude(mut a).0 == 0 && a.draft == "Who called 212-555-0142?"
+        // A note saved before its word was blocked stays here, and so does an old question.
+        a.set_draft("", 0)
+        typed(mut a, HELPER)
+        let _ = told_claude(mut a)
+        a.thoughts = []
+        a.act(.Told(.Blocked { list: ["Maya"] }))
+        a.act(.AskAgain)
+        let (ticket, input, _) = told_claude(mut a)
+        assert ticket > 0 && !input.contains("Maya")
+        a.thoughts = []
+        a.act(.Told(.Blocked { list: ["self-serve"] }))
+        a.act(.AskAgain)
+        assert told_claude(mut a).0 == 0
+    }
+}
+
+test "meeting notes become suggestions, and only what is kept is saved" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        let id = arch(a)
+        paste(mut a, id, "Owen sends the staffing plan by Friday\nThe pilot adds a third team\nCall 212-555-0142\nLunch was good")
+        let (ticket, input, notes) = told_claude(mut a)
+        assert ticket > 0 && notes && !input.contains("555") && input.contains("Lunch was good")
+        assert says(a, .Main, "page>panes>left>meet>word").contains("1 line was held back")
+        replied(mut a, ticket, "{\"items\":[{\"kind\":\"action\",\"text\":\"Owen sends the staffing plan by Friday\",\"line\":1},{\"kind\":\"fact\",\"text\":\"The pilot adds a third team\",\"line\":2},{\"kind\":\"fact\",\"text\":\"Lunch was good\",\"line\":3}]}")
+        let all = a.suggested(id)
+        assert all.len() == 3
+        let before = a.state.items.len()
+        a.act(.KeepIt { id: all[0].id.clone(), pin: true })
+        a.act(.KeepIt { id: all[1].id.clone(), pin: false })
+        a.act(.SkipIt(all[2].id.clone()))
+        save(mut a, mut v)?
+        assert a.suggestions.is_empty() && a.state.items.len() == before + 2
+        let .Some(x) = named(a, "Owen sends the staffing plan by Friday") else { assert false; return }
+        assert x.kind == brain.Kind.Action && x.meeting_id == .Some(id.clone()) && x.today_date == .Some(a.day()) && x.due_at is .Some(at) && a.zone.day(at) == "2027-01-01"
+        assert x.tags.any(|t| t.slug == "owen-tait") && x.source == brain.Source.MeetingNotes
+        assert named(a, "The pilot adds a third team") is .Some(y) && y.kind == brain.Kind.Fact && y.today_date is .None
+        // What was skipped, held or only pasted is nowhere on the disk.
+        let log = std.sys.Fs.read_text("/v/oplog/mac-2026-12.jsonl")?
+        assert !log.contains("Lunch") && !log.contains("555")
+        // The same notes again offer nothing that is already there.
+        paste(mut a, id, "The pilot adds a third team")
+        replied(mut a, told_claude(mut a).0, "{\"items\":[{\"kind\":\"fact\",\"text\":\"The pilot adds a third team\",\"line\":1}]}")
+        assert a.suggestions.is_empty() && says(a, .Main, "page>panes>left>meet>word").contains("Nothing new")
+    }
+}
+
+test "undo takes back a keep and a skip" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        a.links.ai = .Search
+        let id = arch(a)
+        paste(mut a, id, "- Send the deck to Priya\n- The room holds twelve")
+        assert told_claude(mut a).0 == 0
+        let all = a.suggested(id)
+        assert all.len() == 2 && all[0].kind == brain.Kind.Action && all[1].kind == brain.Kind.Fact
+        a.act(.SkipIt(all[1].id.clone()))
+        assert a.suggested(id).len() == 1
+        a.act(.Undo)
+        assert a.suggested(id).len() == 2 && a.suggested(id)[1].text == "The room holds twelve"
+        a.act(.KeepIt { id: all[0].id.clone(), pin: false })
+        save(mut a, mut v)?
+        assert named(a, "Send the deck to Priya") is .Some(_)
+        a.act(.Undo)
+        save(mut a, mut v)?
+        assert named(a, "Send the deck to Priya") is .None
+        // The one that came back can be changed first, then kept with the keyboard.
+        let last = a.suggested(id)
+        let row = Pick { side: .Page, id: "s:${last[last.len() - 1].id}" }
+        a.act(.Edit(row.clone()))
+        if a.edit.clone() is .Some(e) { a.edit = .Some(Edit { text: "The big room holds twelve", ..e }) }
+        assert a.commit()
+        a.act(.Select(row))
+        a.press(.Main, .Ch('k'))
+        save(mut a, mut v)?
+        assert named(a, "The big room holds twelve") is .Some(_)
+    }
+}
+
+test "when Claude fails or makes something up, simple rules read the notes" {
+    provide { std.sys.MemFs } {
+        for made_up in [true, false] {
+            let (a, _) = fresh()?
+            let id = arch(a)
+            paste(mut a, id, "Send the deck to Priya\nThe room holds twelve")
+            let ticket = told_claude(mut a).0
+            if made_up { replied(mut a, ticket, "{\"items\":[{\"kind\":\"fact\",\"text\":\"The moon is cheese\",\"line\":9}]}") } else { refused(mut a, ticket, .Offline) }
+            assert a.suggested(id).len() == 2 && !a.suggestions.any(|s| s.text.contains("moon"))
+            assert says(a, .Main, "page>panes>left>meet>word").contains("simple rules")
+        }
+    }
+}
+
+test "suggestions wait through a restart, and one already decided does not come back" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        a.links.ai = .Search
+        let id = arch(a)
+        paste(mut a, id, "Send the deck to Priya\nThe room holds twelve")
+        for j in move std.mem.take(mut a.jobs) { if j is .KeepSuggestions { list } { std.sys.Fs.write_durable("/v/suggestions.json", std.bytes.of_str(std.json.encode(list)).view_of(), .Ordered)? } }
+        let first = a.suggested(id)[0].id.clone()
+        // The app stops after the note is saved and before the list is.
+        a.act(.KeepIt { id: first.clone(), pin: false })
+        save(mut a, mut v)?
+        let w = Vault.open("/v", "mac", zone())?
+        let kept = read_suggestions("/v")
+        assert kept.len() == 2
+        let b = App.new(zone(), LATE)
+        b.act(.Told(.Ready { state: w.state.clone(), reviewed: w.state.rolled_to.clone(), links: Links {}, blocked: [], suggestions: kept }))
+        assert b.suggested(id).len() == 1 && b.suggested(id)[0].id != first
+        std.sys.Fs.write_durable("/v/suggestions.json", std.bytes.of_str("[{").view_of(), .Ordered)?
+        assert read_suggestions("/v").is_empty()
+    }
+}
+
+test "leaving a paste keeps it here and sends nothing" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        let id = arch(a)
+        a.act(.Meet(id.clone()))
+        a.act(.Edit(Pick { side: .Page, id: "f:notes" }))
+        if a.edit.clone() is .Some(e) { a.edit = .Some(Edit { text: "Half pasted", ..e }) }
+        a.act(.Go(.Stream))
+        assert told_claude(mut a).0 == 0 && a.edit is .None && a.pasted.lookup(id) == .Some("Half pasted")
+        a.act(.Meet(id.clone()))
+        a.act(.Edit(Pick { side: .Page, id: "f:notes" }))
+        assert a.edit is .Some(e) && e.text == "Half pasted"
+    }
+}
+
+test "back and forward go between questions and meetings" {
+    provide { std.sys.MemFs } {
+        let (a, v) = fresh()?
+        a.links.ai = .Search
+        typed(mut a, HELPER)
+        let one = a.asked.clone()
+        a.act(.Go(.Stream))
+        typed(mut a, "When does the release train freeze?")
+        let two = a.asked.clone()
+        save(mut a, mut v)?
+        a.act(.Meet(arch(a)))
+        a.act(.Meet("nexus-${a.day()}"))
+        a.act(.Back)
+        assert a.tab == Tab.Meetings && a.met == arch(a)
+        a.act(.Back)
+        assert a.tab == Tab.Ask && a.asked == two && a.question is .Some(q) && q.id == two
+        a.act(.Back)
+        a.act(.Back)
+        assert a.tab == Tab.Ask && a.asked == one && a.question is .Some(q) && q.id == one
+        a.act(.Forward)
+        a.act(.Forward)
+        assert a.asked == two
+    }
+}
+
+test "every row in Ask Brain and Meetings is where the window looks for it" {
+    provide { std.sys.MemFs } {
+        let (a, _) = fresh()?
+        a.links.ai = .Search
+        typed(mut a, HELPER)
+        let rows = a.rows(.Page)
+        assert !rows.is_empty()
+        for id in rows { assert !says(a, .Main, "page>panes>left>ask>$id").is_empty() }
+        paste(mut a, arch(a), "Send the deck to Priya\nThe room holds twelve")
+        let more = a.rows(.Page)
+        assert more.len() > 4 && more[0] == "f:notes" && more[1].starts_with("s:")
+        for id in more { assert !says(a, .Main, "page>panes>left>meet>$id").is_empty() }
+    }
+}

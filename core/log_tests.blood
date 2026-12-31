@@ -28,6 +28,7 @@ fn full_log() -> Vec<Entry> {
     note(mut log, .SuggestionResolve(Resolve { id: "s", kept: false }))
     note(mut log, .SyncBase(Base { id: "a", last: .Some(Fields { title: "t", done: false }), pending: .None }))
     note(mut log, .TitleLost(LostTitle { id: "a", text: "old" }))
+    note(mut log, .Asked(Question { id: "q", text: "Who?", at: NOW, found: ["a", "b"], answer: "José", cites: ["a"] }))
     note(mut log, .DayRolled(Rolled { day: "2026-12-29", start_at: NOW + 1 }))
     log
 }
@@ -49,7 +50,7 @@ test "replay gives the same state in any file order, and twice" {
     let mixed: Vec<Entry> = []
     for i in 0..log.len() { mixed.push(log[log.len() - 1 - i].clone()); mixed.push(log[i].clone()) }
     assert State.replay(mixed) == live
-    assert live.count == 12 && live.items.len() == 2
+    assert live.count == 13 && live.items.len() == 2
 }
 
 test "unusable lines are named, not guessed at" {

@@ -35,7 +35,7 @@ priv fn row_paths(a: App) -> Vec<(ui.Id, ui.Id)> {
     match p.side {
         .Know => { let s = left.child("lists").child("What I know").child("know"); out.push((s, s.child(p.id))) },
         .Owe => { let s = left.child("lists").child("What I owe").child("owe"); out.push((s, s.child(p.id))); let r = left.child("review"); out.push((r, r.child("card").child(p.id))) },
-        .Page => { let s = left.child("find").child("page"); out.push((s, s.child(p.id))) },
+        .Page => { for s in [left.child("find").child("page"), left.child("ask"), left.child("meet")] { out.push((s, s.child(p.id))) } },
         .Today => {
             let s = main.child("right").child("today")
             out.push((s, s.child(p.id))); out.push((s, s.child("loose").child(p.id))); 
@@ -248,6 +248,7 @@ priv fn loop_window(dir: str, zone: brain.Zone, sample: bool, line: Line, move p
                     } else { send_out(line, move e) }
                 },
                 .PickFile => { if play is .None && pick_file(dir) is .Some(path) { let _ = r.send(mut a, .Main, .File(path), update) }; r.invalidate_all() },
+                .PickNotes => { if play is .None && pick_notes() is .Some(path) { let _ = r.send(mut a, .Main, .NotesFile(path), update) }; r.invalidate_all() },
                 .Reveal(name) => { if play is .None { try { ui.desktop.reveal_file("$dir/$name")? } catch { _ => {} } } },
                 .Quit => r.request_quit(),
             }
@@ -320,17 +321,22 @@ priv fn loop_window(dir: str, zone: brain.Zone, sample: bool, line: Line, move p
 }
 
 /// Whether something outside the app still owes an answer.
-priv fn App.waits(a: App) -> bool { !a.running.is_empty() || a.sync.stage is .Reading || a.sync.stage is .Sending(_) }
+priv fn App.waits(a: App) -> bool { !a.running.is_empty() || !a.thoughts.is_empty() || a.sync.stage is .Reading || a.sync.stage is .Sending(_) }
 
 /// What macOS may have to ask before this errand. The app's own errands never make it ask.
 priv fn question(e: Errand) -> Option<blood_link.Thing> {
     match e { .Mac { quiet, .. } => if quiet { .None } else { .Some(.Events) }, .Reminders { .. } => .Some(.Reminders), _ => .None }
 }
 
-priv fn send_out(line: Line, move e: Errand) { if e is .Claude { .. } { let _ = line.far.send(move e) } else { let _ = line.near.send(move e) } }
+priv fn send_out(line: Line, move e: Errand) { if e is .Claude { .. } || e is .Ask { .. } || e is .Extract { .. } { let _ = line.far.send(move e) } else { let _ = line.near.send(move e) } }
 
 priv fn pick_file(dir: str) -> Option<str> needs { ui.desktop.Host } {
     let got = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a calendar file"), directory: .Some(dir.clone()), allowed_extensions: ["ics"] })? } catch { _ => .None }
+    if got is .Some(list) && !list.is_empty() { .Some(list[0].clone()) } else { .None }
+}
+
+priv fn pick_notes() -> Option<str> needs { ui.desktop.Host } {
+    let got = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose meeting notes"), allowed_extensions: ["txt", "md"] })? } catch { _ => .None }
     if got is .Some(list) && !list.is_empty() { .Some(list[0].clone()) } else { .None }
 }
 

@@ -110,11 +110,17 @@ const EVIDENCE_MAX: u64 = 12
 /// Words that say nothing about what is being asked.
 const SMALL: str = "a an and are at by can did do does for from has have how i in is it me my of on or our that the this to was we what when where which who why will with you"
 
-/// Up to 12 items that best match a question. A named tag counts most, then a name, then a word.
-pub fn evidence(q: str, items: [Item], entities: Vec<Entity>) -> Vec<Item> {
+/// The words of a question that say something.
+pub fn asked_words(q: str) -> Vec<str> {
     let small = SMALL.split(" ")
     let ws: Vec<str> = []
     for w in move words(q) { if !small.contains(w) && !ws.contains(w) { ws.push(w) } }
+    ws
+}
+
+/// Up to 12 items that best match a question. A named tag counts most, then a name, then a word.
+pub fn evidence(q: str, items: [Item], entities: Vec<Entity>) -> Vec<Item> {
+    let ws = asked_words(q)
     let tags: Vec<Tag> = []
     for t in move parse_tags(q) { tags.push(t.tag.clone()) }
     let named: Vec<Tag> = []

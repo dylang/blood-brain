@@ -11,7 +11,7 @@ fn fresh() -> (App, Vault) needs { std.sys.Fs } fails { std.sys.IoError, VaultEr
     v.save(sample_changes(v.state, LATE, zone()), LATE)?
     v.fresh = []
     let a = App.new(zone(), LATE)
-    a.act(.Told(.Ready { state: v.state.clone(), reviewed: v.state.rolled_to.clone(), links: Links {}, blocked: [] }))
+    a.act(.Told(.Ready { state: v.state.clone(), reviewed: v.state.rolled_to.clone(), links: Links {}, blocked: [], suggestions: [] }))
     (a, v)
 }
 
@@ -552,7 +552,7 @@ test "a reminder is chosen from the menu, shows once when it is time, and can wa
 
         // One from while the app was closed shows at the next start.
         let b = App.new(zone(), LATE + 2 * 86_400_000)
-        b.act(.Told(.Ready { state: v.state.clone(), reviewed: "", links: Links {}, blocked: [] }))
+        b.act(.Told(.Ready { state: v.state.clone(), reviewed: "", links: Links {}, blocked: [], suggestions: [] }))
         assert b.ringing().len() == 1
     }
 }

@@ -233,7 +233,7 @@ pub fn editor(mut v: ui.View<Msg>, a: App, key: str, room: f32) {
     st.pad = ui.Insets.all(12.0)
     v.col(key, ui.Box { gap: 10.0, style: v.style(st) }) { mut v =>
         v.on_click(.Hold)
-        let hint = match e.target { .Item(_) => "Text", .Name(_) => "Name", .Role(_) => "Role", .Detail(_, _) => "Project: Nexus", .Note(_) => "New note", .Remind(_) => "3pm, in 2 hours, tomorrow 10am", .NewEntity(k) => if k == brain.TagKind.Person { "Name of the person" } else { "Name of the project" } }
+        let hint = match e.target { .Item(_) => "Text", .Name(_) => "Name", .Role(_) => "Role", .Detail(_, _) => "Project: Nexus", .Note(_) => "New note", .Remind(_) => "3pm, in 2 hours, tomorrow 10am", .Paste(_) => "Paste the notes from this meeting", .Suggested(_) => "Text", .NewEntity(k) => if k == brain.TagKind.Person { "Name of the person" } else { "Name of the project" } }
         boxed_slot(mut v, a, TEXT_BOX, e.text, hint, at)
         if e.target is .Item(_) {
             if e.kind == brain.Kind.Action {
@@ -258,8 +258,10 @@ pub fn editor(mut v: ui.View<Msg>, a: App, key: str, room: f32) {
             if a.item(id) is .Some(x) { v.text_box("about", "Remind me: ${brain.excerpt(x.clean_text, "")}", .Fill, .Hug, v.style(small())) }
             if !e.problem.is_empty() { v.text("problem", e.problem, v.style(ink(13.0, ui.FACE_REGULAR, amber()))) }
         }
+        if e.target is .Suggested(_) && !e.problem.is_empty() { v.text("problem", e.problem, v.style(ink(13.0, ui.FACE_REGULAR, amber()))) }
+        if e.target is .Paste(_) { v.text_box("about", if a.links.ai == Ai.Claude { "The notes are sent to Claude, except lines the private content check holds back. They are not saved. You choose what to keep." } else { "Read on this Mac with simple rules. The notes are not saved. You choose what to keep." }, .Fill, .Hug, v.style(small())) }
         v.row("acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            text_button(mut v, "save", if e.target is .Remind(_) { "Remind me" } else { "Save" }, "Enter", true, .Save)
+            text_button(mut v, "save", if e.target is .Remind(_) { "Remind me" } else if e.target is .Paste(_) { "Find facts and actions" } else { "Save" }, "Enter", true, .Save)
             text_button(mut v, "cancel", "Cancel", "Esc", false, .Cancel)
             v.spacer("gap", .Fill, .Fixed(1.0))
             let can = match e.target { .Item(_) => true, .Detail(key, i) => i < a.entity(key).details.len(), _ => false }
@@ -341,7 +343,7 @@ priv fn chips_below(mut v: ui.View<Msg>, a: App) {
             return
         }
         let p = a.parsed()
-        if p.mode == brain.Mode.Ask { chip(mut v, "ask", "Ask Brain", violet(), .Hold); v.text("a", "Answers are not built yet", v.style(small())); return }
+        if p.mode == brain.Mode.Ask { chip(mut v, "ask", "Ask Brain", violet(), .Hold); v.text("a", if a.links.ai == Ai.Claude { "Sends the question and up to 12 matching notes to Claude" } else { "Finds the notes that match" }, v.style(small())); return }
         chip(mut v, "kind", if p.kind == brain.Kind.Action { "Action" } else { "Fact" }, paper(), .Kind)
         if p.due is .Some(d) {
             let text = brain.due_text(d.at, d.has_time, a.day(), a.zone)
@@ -404,7 +406,7 @@ pub fn toast_over(mut v: ui.View<Msg>, a: App, low: f32) {
         v.row("pop", ui.Box { w: .Hug, gap: 12.0, align: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, fade_exit: true, radius: 10.0, pad: ui.Insets.xy(14.0, 8.0), bg: .Some(ui.Color.from_rgb(0x3B2D35, 1.0)), border_w: 1.0, border: .Some(light(0.22)), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.4 }) }) { mut v =>
             v.text("t", t.text, v.style(ink(13.0, ui.FACE_REGULAR, paper())))
             v.describe_live_polite()
-            if !t.undo.is_empty() { chip(mut v, "undo", "Undo ⌘Z", rose(), .Undo) }
+            if !t.undo.is_empty() || t.back is .Some(_) { chip(mut v, "undo", "Undo ⌘Z", rose(), .Undo) }
         }
     }
 }
